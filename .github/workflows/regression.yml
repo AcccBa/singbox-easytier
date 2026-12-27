@@ -55,6 +55,22 @@ jobs:
           /tmp/sing-box-full version
           /tmp/sing-box-full version 2>&1 | grep -q easytier || { echo "FATAL: 构建里没有 easytier 出站"; exit 1; }
 
+      - name: 真机配置校验（防字段级漂移，这次 beta.6 同步就是靠它兑底）
+        run: |
+          set -euo pipefail
+          CFG=../configs/phone_singbox.check.json   # job 有 working-directory: sing-box，须回一层
+          # 守泄漏：这份副本只允许放占位 secret，谁把真 network_secret 提上来直接红
+          if ! grep -q '"network_secret": "Ckacfe1ed17893a767ef14c2"' "$CFG"; then
+            echo "FATAL: $CFG 的 network_secret 不是约定占位值，禁止提交真凭据"; exit 1
+          fi
+          # 用真二进制整份 decode+build，字段名不认就当场报错。
+          # Android 专有开关在 Linux 会在 initialize network manager 阶段被拒
+          # （实测 override_android_vpn is only supported on Android），属平台限制非配置错误，
+          # 故由脚本只在校验副本里剥掉，仓库里的副本保持与真机一致。
+          TMP=$(mktemp -d)
+          python3 ../scripts/prepare-config-check.py "$CFG" "$TMP/phone.json"
+          /tmp/sing-box-full check -c "$TMP/phone.json"
+
       - name: go vet
         run: go vet -tags "with_easytier,with_quic,with_wireguard,with_utls,with_clash_api" ./protocol/easytier/... ./option/... ./include/...
 
