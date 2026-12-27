@@ -3,13 +3,16 @@ name: apk
 # 所有 action 钉**完整 commit SHA**（防第三方换版本标签投毒）。SHA 于 2026-10-19 由 tag 解引用取得。
 # 端到端出「未签名 release APK」：sing-box/ 构 libbox.aar -> 放进 sfa/app/libs -> gradle。
 # 单仓之后不再跨仓 checkout：aar 由本仓 sing-box/ 目录就地构建。
+# 2026-12-27 上游同步：libbox 出包从 `go run ./cmd/internal/build_libbox`（上游已删除）
+# 改为 `make lib_android`（内部走 `go tool sing-ffi build experimental/libbox/ffi.json`），
+# 因此需要 kotlinc；Kotlin 版本与 SHA-256 均照抄上游 build.yml，不自行放宽。
 # 本工作流不持密钥：不传 LOCAL_PROPERTIES，build.gradle.kts 里「无 KEYSTORE_PASS 就不配签名」。
 
 on:
   workflow_dispatch:
     inputs:
       platform:
-        description: "gomobile platform"
+        description: "目标平台（make TARGET）"
         default: android/arm64
   # ① 客户端侧改动的编译门：sfa/** 有 push 就自动跑一次完整构建（aar + gradle）。
   # 为什么不是 regression.yml：regression 跑的是 go build/vet/test，测不到 Kotlin/Gradle。
@@ -53,16 +56,35 @@ jobs:
         with:
           packages: "platform-tools build-tools;37.0.0 platforms;android-36 ndk;28.0.13004108"
 
+      - name: 安装 Kotlin 编译器（sing-ffi 出 aar 需要；版本与哈希照抄上游 build.yml）
+        run: |
+          set -euo pipefail
+          VER=2.4.10
+          curl -fsSL --retry 3 "https://github.com/JetBrains/kotlin/releases/download/v${VER}/kotlin-compiler-${VER}.zip" -o kotlin.zip
+          echo '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d  kotlin.zip' | sha256sum -c -
+          unzip -q kotlin.zip
+          rm kotlin.zip
+          echo "$PWD/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_HOME=$PWD/kotlinc" >> "$GITHUB_ENV"
+
       - name: 构建 libbox.aar 并放进 sfa/app/libs
         run: |
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.12
-          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.12
+          set -euo pipefail
           export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/28.0.* | head -1)"
-          echo "NDK=$ANDROID_NDK_HOME"
-          ( cd sing-box && go run ./cmd/internal/build_libbox -target android -platform "$PLATFORM" )
+          test -d "$ANDROID_NDK_HOME" || { echo "FATAL: 未找到 NDK"; exit 1; }
+          echo "NDK=$ANDROID_NDK_HOME  KOTLIN_HOME=${KOTLIN_HOME:-未设置}"
+          # VERSION 显式传入：不依赖 git describe，避免本仓 tag 与上游 tag 混用造成版本号错标
+          VER=$(grep -m1 '^VERSION_NAME=' sfa/version.properties | cut -d= -f2)
+          echo "VERSION=$VER TARGET=$PLATFORM"
+          ( cd sing-box && GOTOOLCHAIN=local make lib_android TARGET="$PLATFORM" VERSION="$VER" OUT=build/ffi )
+          # 产物名与数量必须回读确认，不能假设
+          find sing-box/build/ffi -maxdepth 1 -name '*.aar' -printf '  %f %s\n'
+          for f in libbox.aar libbox-legacy.aar; do
+            test -s "sing-box/build/ffi/$f" || { echo "FATAL: 产物缺失或为空: $f"; exit 1; }
+          done
           mkdir -p sfa/app/libs
-          cp sing-box/libbox.aar sing-box/libbox-legacy.aar sfa/app/libs/
+          cp sing-box/build/ffi/libbox.aar sing-box/build/ffi/libbox-legacy.aar sfa/app/libs/
+          sha256sum sfa/app/libs/*.aar
           ls -la sfa/app/libs/
 
       - name: gradle 出未签名 release

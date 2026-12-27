@@ -1,6 +1,5 @@
 package io.nekohasekai.sfa.bg
 
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.sfa.Application
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +15,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import io.nekohasekai.libbox.createZipArchive as libboxCreateZipArchive
 
 data class PowerReport(
     val id: String,
@@ -69,6 +69,7 @@ object PowerReportManager {
     }
 
     private fun scanReports(): List<PowerReport> {
+        if (!::workingDir.isInitialized) return emptyList()
         val reportsDir = File(workingDir, POWER_REPORTS_DIR_NAME)
         if (!reportsDir.isDirectory) return emptyList()
         val directories = reportsDir.listFiles { file -> file.isDirectory } ?: return emptyList()
@@ -180,7 +181,7 @@ object PowerReportManager {
             if (!includeLog) {
                 File(strippedDir, GO_LOG_FILE_NAME).delete()
             }
-            Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
+            libboxCreateZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
             zipFile
         }
     }

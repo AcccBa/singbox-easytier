@@ -34,7 +34,7 @@ class BootReceiver : BroadcastReceiver() {
                         return@launch
                     }
                     withContext(Dispatchers.Main) {
-                        BoxService.start().join()
+                        BoxService.startNow()
                     }
                 }
             } catch (e: Exception) {

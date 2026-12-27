@@ -2,6 +2,7 @@ package io.nekohasekai.sfa.xposed
 
 import android.content.Context
 import io.nekohasekai.sfa.xposed.hooks.HookIConnectivityManagerOnTransact
+import io.nekohasekai.sfa.xposed.hooks.XHook
 import io.nekohasekai.sfa.xposed.hooks.XposedApi
 import io.nekohasekai.sfa.xposed.hooks.hidevpn.ConnectivityServiceHookHelper
 import io.nekohasekai.sfa.xposed.hooks.hidevpn.HookNetworkCapabilitiesWriteToParcel
@@ -18,10 +19,10 @@ object HookInstaller {
     private val currentActivityThreadMethod by lazy { activityThreadClass.getMethod("currentActivityThread") }
     private val getSystemContextMethod by lazy { activityThreadClass.getMethod("getSystemContext") }
 
-    fun install(api: XposedApi, classLoader: ClassLoader) {
+    fun install(api: XposedApi, classLoader: ClassLoader): Boolean {
         if (!installed.compareAndSet(false, true)) {
             HookErrorStore.i(TAG, "Hooks already installed")
-            return
+            return true
         }
         PrivilegeSettingsStore.loadFromDisk()
         val systemContext = resolveSystemContext()
@@ -34,17 +35,32 @@ object HookInstaller {
             HookNetworkInterfaceGetName(api, classLoader),
         )
 
+        return installHooks(hooks)
+    }
+
+    internal fun installHooks(
+        hooks: Array<out XHook>,
+        onError: (XHook, Throwable) -> Unit = { hook, error ->
+            HookErrorStore.e(
+                TAG,
+                "Failed to inject ${hook.javaClass.simpleName}",
+                error,
+            )
+        },
+    ): Boolean {
+        var allSucceeded = true
         hooks.forEach { hook ->
             try {
                 hook.injectHook()
+                if (!hook.isInstalled()) {
+                    allSucceeded = false
+                }
             } catch (e: Throwable) {
-                HookErrorStore.e(
-                    TAG,
-                    "Failed to inject ${hook.javaClass.simpleName}",
-                    e,
-                )
+                allSucceeded = false
+                onError(hook, e)
             }
         }
+        return allSucceeded
     }
 
     private fun resolveSystemContext(): Context? = try {

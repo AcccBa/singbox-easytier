@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
@@ -19,7 +18,6 @@ import (
 	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
-	N "github.com/sagernet/sing/common/network"
 
 	"github.com/miekg/dns"
 )
@@ -39,7 +37,6 @@ func newRuleActionRouteOptions(options option.RawRouteOptionsActionOptions) (Rul
 		UDPTimeout:                time.Duration(options.UDPTimeout),
 		TLSFragment:               options.TLSFragment,
 		TLSFragmentFallbackDelay:  time.Duration(options.TLSFragmentFallbackDelay),
-		TLSRecordFragment:         options.TLSRecordFragment,
 		TLSSpoof:                  spoof,
 		TLSSpoofMethod:            spoofMethod,
 	}, nil
@@ -54,10 +51,12 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 		if err != nil {
 			return nil, err
 		}
-		return &RuleActionRoute{
-			Outbound:               action.RouteOptions.Outbound,
-			RuleActionRouteOptions: routeOptions,
-		}, nil
+		result := &RuleActionRoute{RuleActionRouteOptions: routeOptions}
+		err = adapter.BindOutboundReference(ctx, action.RouteOptions.Outbound, &result.Outbound)
+		if err != nil {
+			return nil, err
+		}
+		return result, nil
 	case C.RuleActionTypeRouteOptions:
 		routeOptions, err := newRuleActionRouteOptions(option.RawRouteOptionsActionOptions(action.RouteOptionsOptions))
 		if err != nil {
@@ -69,32 +68,12 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 		if err != nil {
 			return nil, err
 		}
-		return &RuleActionBypass{
-			Outbound:               action.BypassOptions.Outbound,
-			RuleActionRouteOptions: routeOptions,
-		}, nil
-	case C.RuleActionTypeDirect:
-		directDialer, err := dialer.New(ctx, option.DialerOptions{
-			AbstractDialerOptions: action.DirectOptions.AbstractDialerOptions,
-		}, false)
+		result := &RuleActionBypass{RuleActionRouteOptions: routeOptions}
+		err = adapter.BindOutboundReference(ctx, action.BypassOptions.Outbound, &result.Outbound)
 		if err != nil {
 			return nil, err
 		}
-		var description string
-		descriptions := action.DirectOptions.Descriptions()
-		switch len(descriptions) {
-		case 0:
-		case 1:
-			description = F.ToString("(", descriptions[0], ")")
-		case 2:
-			description = F.ToString("(", descriptions[0], ",", descriptions[1], ")")
-		default:
-			description = F.ToString("(", descriptions[0], ",", descriptions[1], ",...)")
-		}
-		return &RuleActionDirect{
-			Dialer:      directDialer,
-			description: description,
-		}, nil
+		return result, nil
 	case C.RuleActionTypeReject:
 		return &RuleActionReject{
 			Method: action.RejectOptions.Method,
@@ -113,6 +92,7 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 		return &RuleActionSniffOverrideDestination{}, nil
 	case C.RuleActionTypeResolve:
 		return &RuleActionResolve{
+			RouteOnly:              action.ResolveOptions.RouteOnly,
 			Server:                 action.ResolveOptions.Server,
 			Timeout:                time.Duration(action.ResolveOptions.Timeout),
 			Strategy:               C.DomainStrategy(action.ResolveOptions.Strategy),
@@ -120,7 +100,6 @@ func NewRuleAction(ctx context.Context, logger logger.ContextLogger, action opti
 			DisableOptimisticCache: action.ResolveOptions.DisableOptimisticCache,
 			RewriteTTL:             action.ResolveOptions.RewriteTTL,
 			ClientSubnet:           action.ResolveOptions.ClientSubnet.Build(netip.Prefix{}),
-			MatchOnly:              action.ResolveOptions.MatchOnly,
 		}, nil
 	default:
 		panic(F.ToString("unknown rule action: ", action.Action))
@@ -230,15 +209,12 @@ type RuleActionRouteOptions struct {
 	OverrideAddress           M.Socksaddr
 	OverridePort              uint16
 	NetworkStrategy           *C.NetworkStrategy
-	NetworkType               []C.InterfaceType
-	FallbackNetworkType       []C.InterfaceType
 	FallbackDelay             time.Duration
 	UDPDisableDomainUnmapping bool
 	UDPConnect                bool
 	UDPTimeout                time.Duration
-	TLSFragment               bool
+	TLSFragment               option.TLSFragment
 	TLSFragmentFallbackDelay  time.Duration
-	TLSRecordFragment         bool
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
 }
@@ -262,12 +238,6 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 	if r.NetworkStrategy != nil {
 		descriptions = append(descriptions, F.ToString("network-strategy=", r.NetworkStrategy))
 	}
-	if r.NetworkType != nil {
-		descriptions = append(descriptions, F.ToString("network-type=", strings.Join(common.Map(r.NetworkType, C.InterfaceType.String), ",")))
-	}
-	if r.FallbackNetworkType != nil {
-		descriptions = append(descriptions, F.ToString("fallback-network-type=", strings.Join(common.Map(r.FallbackNetworkType, C.InterfaceType.String), ",")))
-	}
 	if r.FallbackDelay > 0 {
 		descriptions = append(descriptions, F.ToString("fallback-delay=", r.FallbackDelay.String()))
 	}
@@ -280,14 +250,11 @@ func (r *RuleActionRouteOptions) Descriptions() []string {
 	if r.UDPTimeout > 0 {
 		descriptions = append(descriptions, "udp-timeout")
 	}
-	if r.TLSFragment {
-		descriptions = append(descriptions, "tls-fragment")
+	if r.TLSFragment != "" {
+		descriptions = append(descriptions, "tls-fragment="+string(r.TLSFragment))
 	}
-	if r.TLSFragmentFallbackDelay > 0 {
+	if r.TLSFragment == C.TLSFragmentSegment && r.TLSFragmentFallbackDelay > 0 {
 		descriptions = append(descriptions, F.ToString("tls-fragment-fallback-delay=", r.TLSFragmentFallbackDelay.String()))
-	}
-	if r.TLSRecordFragment {
-		descriptions = append(descriptions, "tls-record-fragment")
 	}
 	if r.TLSSpoof != "" {
 		descriptions = append(descriptions, F.ToString("tls-spoof=", r.TLSSpoof))
@@ -397,19 +364,6 @@ func (r *RuleActionDNSRouteOptions) String() string {
 		descriptions = append(descriptions, "remove-client-subnet")
 	}
 	return F.ToString("route-options(", strings.Join(descriptions, ","), ")")
-}
-
-type RuleActionDirect struct {
-	Dialer      N.Dialer
-	description string
-}
-
-func (r *RuleActionDirect) Type() string {
-	return C.RuleActionTypeDirect
-}
-
-func (r *RuleActionDirect) String() string {
-	return "direct" + r.description
 }
 
 var (
@@ -539,6 +493,10 @@ func (r *RuleActionSniff) build() error {
 			r.PacketSniffers = append(r.PacketSniffers, sniff.DomainNameQuery)
 		case C.ProtocolSTUN:
 			r.PacketSniffers = append(r.PacketSniffers, sniff.STUNMessage)
+		case C.ProtocolWireGuard:
+			r.PacketSniffers = append(r.PacketSniffers, sniff.WireGuard)
+		case C.ProtocolTailscaleDisco:
+			r.PacketSniffers = append(r.PacketSniffers, sniff.TailscaleDisco)
 		case C.ProtocolBitTorrent:
 			r.StreamSniffers = append(r.StreamSniffers, sniff.BitTorrent)
 			r.PacketSniffers = append(r.PacketSniffers, sniff.UTP)
@@ -585,6 +543,7 @@ func (r *RuleActionSniffOverrideDestination) String() string {
 }
 
 type RuleActionResolve struct {
+	RouteOnly              bool
 	Server                 string
 	Timeout                time.Duration
 	Strategy               C.DomainStrategy
@@ -592,7 +551,6 @@ type RuleActionResolve struct {
 	DisableOptimisticCache bool
 	RewriteTTL             *uint32
 	ClientSubnet           netip.Prefix
-	MatchOnly              bool
 }
 
 func (r *RuleActionResolve) Type() string {
@@ -603,6 +561,9 @@ func (r *RuleActionResolve) String() string {
 	var options []string
 	if r.Server != "" {
 		options = append(options, r.Server)
+	}
+	if r.RouteOnly {
+		options = append(options, "route_only")
 	}
 	if r.Strategy != C.DomainStrategyAsIS {
 		options = append(options, F.ToString(option.DomainStrategy(r.Strategy)))
@@ -621,9 +582,6 @@ func (r *RuleActionResolve) String() string {
 	}
 	if r.ClientSubnet.IsValid() {
 		options = append(options, F.ToString("client_subnet=", r.ClientSubnet))
-	}
-	if r.MatchOnly {
-		options = append(options, "match_only")
 	}
 	if len(options) == 0 {
 		return "resolve"

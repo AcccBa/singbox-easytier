@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/compatible"
+	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -393,22 +395,36 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 					close(cond)
 				}
 			}
-			response, ttl, isStale := c.loadResponse(cacheKey)
-			if response != nil {
-				if isStale && !options.DisableOptimisticCache {
-					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options, responseChecker)
-					logOptimisticResponse(c.logger, ctx, response)
-					response.Id = message.Id
-					operation.release()
-					return nil, response, exchangeDone, nil
-				} else if !isStale {
-					logCachedResponse(c.logger, ctx, response, ttl)
-					response.Id = message.Id
-					operation.release()
-					return nil, response, exchangeDone, nil
+			response, ttl, isStale := c.loadResponseWithOptions(cacheKey, options)
+			if response != nil && (!isStale || !options.DisableOptimisticCache) {
+				operation.release()
+				if isStale {
+					c.backgroundRefreshDNS(transport, cacheKey, message.Copy(), options)
 				}
+				if responseChecker != nil && !responseChecker(response) {
+					logRejectedResponse(c.logger, ctx, response)
+					return nil, nil, exchangeDone, ErrResponseRejectedCached
+				}
+				if isStale {
+					logOptimisticResponse(c.logger, ctx, response)
+				} else {
+					logCachedResponse(c.logger, ctx, response, ttl)
+				}
+				response.Id = message.Id
+				return nil, response, exchangeDone, nil
 			}
 			if !loaded {
+				break
+			}
+			contextTransport, transportTagLoaded := adapter.DNSTransportTagFromContext(ctx)
+			if transportTagLoaded && transport.Tag() == contextTransport {
+				return nil, nil, exchangeDone, E.New("DNS query loopback in transport[", contextTransport, "]")
+			}
+			// Endpoint underlay/peer resolutions run on their own context without
+			// the outer query's transport tag. Avoid blocking on an in-flight
+			// deduplication entry that may itself be waiting on this endpoint;
+			// proceeding directly lets endpoint self-cycle detection fail fast.
+			if endpoint.StartupOwnerFromContext(ctx) != nil {
 				break
 			}
 			if !allowWait {
@@ -432,7 +448,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 		operation.release()
 		return nil, nil, exchangeDone, E.New("DNS query loopback in transport[", contextTransport, "]")
 	}
-	operation.ctx = adapter.ContextWithDNSTransportTag(ctx, transport.Tag())
+	operation.ctx = adapter.ContextWithDNSTransportTag(interrupt.ContextWithIsResourceDownload(interrupt.ContextWithIsExternalConnection(ctx, false), false), transport.Tag())
 	if !disableCache && responseChecker != nil && c.rdrc != nil {
 		rejected := c.rdrc.LoadRDRC(transport.Tag(), question.Name, question.Qtype)
 		if rejected {
@@ -659,7 +675,7 @@ func (c *Client) lookupToExchange(ctx context.Context, transport adapter.DNSTran
 func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTransport, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) ([]netip.Addr, error) {
 	question := message.Question[0]
 	cacheKey := c.newCacheKey(transport, question, message, options)
-	response, _, isStale := c.loadResponse(cacheKey)
+	response, _, isStale := c.loadResponseWithOptions(cacheKey, options)
 	if response == nil {
 		return nil, ErrNotCached
 	}
@@ -667,7 +683,13 @@ func (c *Client) questionCache(ctx context.Context, transport adapter.DNSTranspo
 		if options.DisableOptimisticCache {
 			return nil, ErrNotCached
 		}
-		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options, responseChecker)
+		c.backgroundRefreshDNS(transport, cacheKey, c.prepareExchangeMessage(message.Copy(), options), options)
+	}
+	if responseChecker != nil && !responseChecker(response) {
+		logRejectedResponse(c.logger, ctx, response)
+		return nil, ErrResponseRejectedCached
+	}
+	if isStale {
 		logOptimisticResponse(c.logger, ctx, response)
 	}
 	if response.Rcode != dns.RcodeSuccess {
@@ -685,8 +707,12 @@ func (c *Client) getRoundRobin(response *dnsMsg) *dns.Msg {
 }
 
 func (c *Client) loadResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
+	return c.loadResponseWithOptions(key, adapter.DNSQueryOptions{})
+}
+
+func (c *Client) loadResponseWithOptions(key dnsCacheKey, options adapter.DNSQueryOptions) (*dns.Msg, int, bool) {
 	if c.dnsCache != nil {
-		response, ttl, isStale := c.loadPersistentResponse(key)
+		response, ttl, isStale := c.loadPersistentResponseWithOptions(key, options)
 		if response != nil && c.roundRobinIndex != nil {
 			c.roundRobinAccess.Lock()
 			state, loaded := c.roundRobinIndex.Get(key)
@@ -730,6 +756,10 @@ func (c *Client) loadResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 }
 
 func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
+	return c.loadPersistentResponseWithOptions(key, adapter.DNSQueryOptions{})
+}
+
+func (c *Client) loadPersistentResponseWithOptions(key dnsCacheKey, options adapter.DNSQueryOptions) (*dns.Msg, int, bool) {
 	rawMessage, expireAt, loaded := c.dnsCache.LoadDNSCache(key.persistentName(), key.Name, key.Qtype)
 	if !loaded {
 		return nil, 0, false
@@ -743,7 +773,13 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 		c.dnsCache.DeleteDNSCache(key.persistentName(), key.Name, key.Qtype, rawMessage)
 		return nil, 0, false
 	}
+	storedTTL := computeTimeToLive(response)
 	if c.disableExpire {
+		if options.RewriteTTL != nil {
+			normalizeTTL(response, *options.RewriteTTL)
+		} else if c.maxCacheTTL > 0 && storedTTL > c.maxCacheTTL {
+			normalizeTTL(response, c.maxCacheTTL)
+		}
 		return response, 0, false
 	}
 	timeNow := time.Now()
@@ -755,6 +791,25 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 		return nil, 0, false
 	}
 	nowTTL := max(int(expireAt.Sub(timeNow).Seconds()), 0)
+	var effectiveCap uint32
+	if options.RewriteTTL != nil {
+		effectiveCap = *options.RewriteTTL
+	} else {
+		effectiveCap = c.maxCacheTTL
+	}
+	if effectiveCap > 0 || options.RewriteTTL != nil {
+		expiredByAge := false
+		if storedTTL > effectiveCap {
+			storedAt := expireAt.Add(-time.Duration(storedTTL) * time.Second)
+			if !timeNow.Before(storedAt.Add(time.Duration(effectiveCap) * time.Second)) {
+				expiredByAge = true
+			}
+		}
+		if uint32(nowTTL) > effectiveCap || expiredByAge {
+			c.dnsCache.DeleteDNSCache(key.persistentName(), key.Name, key.Qtype, rawMessage)
+			return nil, 0, false
+		}
+	}
 	normalizeTTL(response, uint32(nowTTL))
 	return response, nowTTL, false
 }
@@ -787,7 +842,7 @@ func (c *Client) applyResponseOptions(question dns.Question, response *dns.Msg, 
 	return timeToLive
 }
 
-func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCacheKey, message *dns.Msg, options adapter.DNSQueryOptions, responseChecker func(response *dns.Msg) bool) {
+func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCacheKey, message *dns.Msg, options adapter.DNSQueryOptions) {
 	_, loaded := c.backgroundRefresh.LoadOrStore(key, struct{}{})
 	if loaded {
 		return
@@ -808,23 +863,7 @@ func (c *Client) backgroundRefreshDNS(transport adapter.DNSTransport, key dnsCac
 			}
 			return
 		}
-		if responseChecker != nil {
-			var rejected bool
-			if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
-				rejected = true
-			} else {
-				rejected = !responseChecker(response)
-			}
-			if rejected {
-				if c.logger != nil {
-					c.logger.DebugContext(ctx, "optimistic refresh rejected for ", FqdnToDomain(key.Name))
-				}
-				if c.rdrc != nil {
-					c.rdrc.SaveRDRCAsync(transport.Tag(), key.Name, key.Qtype, c.logger)
-				}
-				return
-			}
-		} else if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
+		if response.Rcode != dns.RcodeSuccess && response.Rcode != dns.RcodeNameError {
 			return
 		}
 		storeKey, storable := c.finishCacheKey(transport, key)
@@ -869,8 +908,7 @@ func (c *Client) exchangeToTransport(ctx context.Context, transport adapter.DNST
 		stripDNSPadding(response)
 		return response, nil
 	}
-	var rcodeError RcodeError
-	if errors.As(err, &rcodeError) {
+	if rcodeError, ok := errors.AsType[RcodeError](err); ok {
 		return FixedResponseStatus(message, int(rcodeError)), nil
 	}
 	return nil, err
@@ -883,8 +921,7 @@ func (c *Client) exchangeToTransportAsync(ctx context.Context, transport adapter
 			callback(response, nil)
 			return
 		}
-		var rcodeError RcodeError
-		if errors.As(err, &rcodeError) {
+		if rcodeError, ok := errors.AsType[RcodeError](err); ok {
 			callback(FixedResponseStatus(message, int(rcodeError)), nil)
 			return
 		}

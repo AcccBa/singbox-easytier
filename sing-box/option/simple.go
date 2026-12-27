@@ -104,14 +104,14 @@ type _HTTPOutboundOptions struct {
 	Headers                badoption.HTTPHeader `json:"headers,omitempty"`
 	Version                int                  `json:"version,omitempty" enum:"0,1,2,3"`
 	DisableVersionFallback bool                 `json:"disable_version_fallback,omitempty"`
-	HTTP2Options           HTTP2Options         `json:"-"`
-	HTTP3Options           QUICOptions          `json:"-"`
+	UDPFastOpen            bool                 `json:"udp_fast_open,omitzero"`
+	HTTPClientTransportOptions
 }
 
 type HTTPOutboundOptions _HTTPOutboundOptions
 
 func (o HTTPOutboundOptions) MarshalJSON() ([]byte, error) {
-	return badjson.MarshallObjects(_HTTPOutboundOptions(o), httpVersionVariant(o.Version, o.HTTP2Options, o.HTTP3Options))
+	return badjson.MarshallObjects(_HTTPOutboundOptions(o), o.versionOptions(o.Version))
 }
 
 func (o *HTTPOutboundOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
@@ -122,7 +122,7 @@ func (o *HTTPOutboundOptions) UnmarshalJSONContext(ctx context.Context, content 
 	if err := o.H3CongestionControl.Validate([]int{o.Version}, false); err != nil {
 		return err
 	}
-	return unmarshalHTTPVersionOptions(ctx, content, (*_HTTPOutboundOptions)(o), o.Version, &o.HTTP2Options, &o.HTTP3Options)
+	return o.unmarshalVersionOptions(ctx, content, (*_HTTPOutboundOptions)(o), o.Version)
 }
 
 func (o HTTPOutboundOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {

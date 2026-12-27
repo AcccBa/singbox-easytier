@@ -14,6 +14,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/settings"
+	"github.com/sagernet/sing-box/common/sourceaddr"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/option"
@@ -38,10 +39,12 @@ type NetworkManager struct {
 	logger                  logger.ContextLogger
 	router                  adapter.Router
 	interfaceFinder         *control.DefaultInterfaceFinder
+	sourceAddresses         sourceaddr.Table
 	networkInterfaces       common.TypedValue[[]adapter.NetworkInterface]
 	autoDetectInterface     bool
 	defaultOptions          adapter.NetworkOptions
 	autoRedirectOutputMark  uint32
+	hostPort                common.TypedValue[tun.RoutedPort]
 	bridgeInterfaceAccess   sync.Mutex
 	bridgeInterfaces        []string
 	ebpfSelfBypass          ebpfSelfBypassState
@@ -56,15 +59,21 @@ type NetworkManager struct {
 	inbound                 adapter.InboundManager
 	outbound                adapter.OutboundManager
 	needWIFIState           bool
+	wifiMonitorAccess       sync.Mutex
+	wifiMonitorStarted      bool
+	wifiMonitorClosed       bool
 	wifiMonitor             settings.WIFIMonitor
+	newWIFIMonitor          func(logger.ContextLogger, func(adapter.WIFIState)) (settings.WIFIMonitor, error)
 	wifiState               adapter.WIFIState
 	networkEnvironment      uint64
+	gatewayMACAddresses     []string
 	stateAccess             sync.RWMutex
 	environmentUpdateAccess sync.Mutex
 	environmentUpdateTimer  *time.Timer
 	startedCtx              context.Context
 	interfaceUpdateAccess   sync.Mutex
 	interfaceUpdateCancel   context.CancelFunc
+	bindInterface           common.TypedValue[*control.Interface]
 	networkResetPending     bool
 	resetRunAccess          sync.Mutex
 	powerUpdateAccess       sync.Mutex
@@ -169,6 +178,11 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			scope.Add(r.networkMonitor.Close)
 		}
 		if r.interfaceMonitor != nil {
+			sourceAddressUpdate := r.interfaceFinder.RegisterInterfaceUpdateCallback(r.sourceAddresses.Update)
+			scope.Add(func() error {
+				r.interfaceFinder.UnregisterInterfaceUpdateCallback(sourceAddressUpdate)
+				return nil
+			})
 			monitor.Start("initialize interface monitor")
 			err := r.interfaceMonitor.Start()
 			monitor.Finish()
@@ -176,11 +190,23 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 				return err
 			}
 			scope.Add(r.interfaceMonitor.Close)
-			interfaceUpdateElement := r.interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)
-			scope.Add(func() error {
-				r.interfaceMonitor.UnregisterCallback(interfaceUpdateElement)
-				return nil
-			})
+			if !r.autoDetectInterface && r.defaultOptions.BindInterface != "" {
+				bindInterface, err := r.interfaceFinder.ByName(r.defaultOptions.BindInterface)
+				if err == nil && bindInterface.Flags&net.FlagUp != 0 {
+					r.bindInterface.Store(bindInterface)
+				}
+				bindInterfaceUpdateElement := r.interfaceFinder.RegisterInterfaceUpdateCallback(r.notifyBindInterfaceUpdate)
+				scope.Add(func() error {
+					r.interfaceFinder.UnregisterInterfaceUpdateCallback(bindInterfaceUpdateElement)
+					return nil
+				})
+			} else {
+				interfaceUpdateElement := r.interfaceMonitor.RegisterCallback(r.notifyInterfaceUpdate)
+				scope.Add(func() error {
+					r.interfaceMonitor.UnregisterCallback(interfaceUpdateElement)
+					return nil
+				})
+			}
 		}
 	case adapter.StartStateStart:
 		if C.IsAndroid && r.platformInterface == nil {
@@ -204,20 +230,23 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 			}
 		}
 	case adapter.StartStatePostStart:
-		if r.needWIFIState && !(r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor()) {
-			wifiMonitor, err := settings.NewWIFIMonitor(r.logger, r.onWIFIStateChanged)
-			if err != nil {
-				if err != os.ErrInvalid {
-					r.logger.Warn(E.Cause(err, "create WIFI monitor"))
-				}
-			} else {
-				r.wifiMonitor = wifiMonitor
-				scope.Add(wifiMonitor.Close)
-				err = r.wifiMonitor.Start()
-				if err != nil {
-					r.logger.Warn(E.Cause(err, "start WIFI monitor"))
-				}
+		scope.Add(func() error {
+			r.wifiMonitorAccess.Lock()
+			r.wifiMonitorClosed = true
+			wifiMonitor := r.wifiMonitor
+			r.wifiMonitor = nil
+			r.wifiMonitorAccess.Unlock()
+			if wifiMonitor != nil {
+				return wifiMonitor.Close()
 			}
+			return nil
+		})
+		r.wifiMonitorAccess.Lock()
+		r.wifiMonitorStarted = true
+		shouldStartWIFI := r.needWIFIState
+		r.wifiMonitorAccess.Unlock()
+		if shouldStartWIFI {
+			r.ensureWIFIMonitor()
 		}
 		scope.Add(func() error {
 			r.resetRunAccess.Lock()
@@ -251,7 +280,34 @@ func (r *NetworkManager) Start(stage adapter.StartStage, scope *adapter.Scope) e
 	return nil
 }
 
+func (r *NetworkManager) ensureWIFIMonitor() {
+	if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
+		return
+	}
+	r.wifiMonitorAccess.Lock()
+	defer r.wifiMonitorAccess.Unlock()
+	if !r.wifiMonitorStarted || r.wifiMonitorClosed || r.wifiMonitor != nil {
+		return
+	}
+	createMonitor := r.newWIFIMonitor
+	if createMonitor == nil {
+		createMonitor = settings.NewWIFIMonitor
+	}
+	wifiMonitor, err := createMonitor(r.logger, r.onWIFIStateChanged)
+	if err != nil {
+		if err != os.ErrInvalid {
+			r.logger.Warn(E.Cause(err, "create WIFI monitor"))
+		}
+		return
+	}
+	r.wifiMonitor = wifiMonitor
+	if err = wifiMonitor.Start(); err != nil {
+		r.logger.Warn(E.Cause(err, "start WIFI monitor"))
+	}
+}
+
 func (r *NetworkManager) Initialize(ruleSets []adapter.RuleSet) {
+	r.wifiMonitorAccess.Lock()
 	for _, ruleSet := range ruleSets {
 		metadata := ruleSet.Metadata()
 		if metadata.ContainsWIFIRule {
@@ -259,10 +315,35 @@ func (r *NetworkManager) Initialize(ruleSets []adapter.RuleSet) {
 			break
 		}
 	}
+	r.wifiMonitorAccess.Unlock()
+}
+
+func (r *NetworkManager) UpdateRuleSets(ruleSets []adapter.RuleSet) {
+	hasWIFIRule := false
+	for _, ruleSet := range ruleSets {
+		if ruleSet.Metadata().ContainsWIFIRule {
+			hasWIFIRule = true
+			break
+		}
+	}
+	if !hasWIFIRule {
+		return
+	}
+	r.wifiMonitorAccess.Lock()
+	r.needWIFIState = true
+	shouldStart := r.wifiMonitorStarted && !r.wifiMonitorClosed && r.wifiMonitor == nil
+	r.wifiMonitorAccess.Unlock()
+	if shouldStart {
+		r.ensureWIFIMonitor()
+	}
 }
 
 func (r *NetworkManager) InterfaceFinder() control.InterfaceFinder {
 	return r.interfaceFinder
+}
+
+func (r *NetworkManager) SourceAddresses() *sourceaddr.Table {
+	return &r.sourceAddresses
 }
 
 func (r *NetworkManager) UpdateInterfaces() error {
@@ -320,7 +401,12 @@ func (r *NetworkManager) UpdateInterfaces() error {
 }
 
 func (r *NetworkManager) DefaultNetworkInterface() *adapter.NetworkInterface {
-	iif := r.interfaceMonitor.DefaultInterface()
+	var iif *control.Interface
+	if !r.autoDetectInterface && r.defaultOptions.BindInterface != "" {
+		iif = r.bindInterface.Load()
+	} else if r.interfaceMonitor != nil {
+		iif = r.interfaceMonitor.DefaultInterface()
+	}
 	if iif == nil {
 		return nil
 	}
@@ -395,6 +481,17 @@ func (r *NetworkManager) AutoRedirectOutputMark() uint32 {
 	return r.autoRedirectOutputMark
 }
 
+func (r *NetworkManager) RegisterHostPort(port tun.RoutedPort) {
+	if r.hostPort.Load() != nil {
+		return
+	}
+	r.hostPort.Store(port)
+}
+
+func (r *NetworkManager) HostPort() tun.RoutedPort {
+	return r.hostPort.Load()
+}
+
 func (r *NetworkManager) RegisterBridgeInterface(interfaceName string) {
 	r.bridgeInterfaceAccess.Lock()
 	defer r.bridgeInterfaceAccess.Unlock()
@@ -431,6 +528,8 @@ func (r *NetworkManager) PackageManager() tun.PackageManager {
 }
 
 func (r *NetworkManager) NeedWIFIState() bool {
+	r.wifiMonitorAccess.Lock()
+	defer r.wifiMonitorAccess.Unlock()
 	return r.needWIFIState
 }
 
@@ -458,12 +557,25 @@ func (r *NetworkManager) onWIFIStateChanged(state adapter.WIFIState) {
 }
 
 func (r *NetworkManager) UpdateWIFIState(ctx context.Context) {
+	r.wifiMonitorAccess.Lock()
+	if r.wifiMonitorClosed {
+		r.wifiMonitorAccess.Unlock()
+		return
+	}
+	wifiMonitor := r.wifiMonitor
+	r.wifiMonitorAccess.Unlock()
 	var state adapter.WIFIState
-	if r.wifiMonitor != nil {
-		state = r.wifiMonitor.ReadWIFIState(ctx)
+	if wifiMonitor != nil {
+		state = wifiMonitor.ReadWIFIState(ctx)
 	} else if r.platformInterface != nil && r.platformInterface.UsePlatformWIFIMonitor() {
 		state = r.platformInterface.ReadWIFIState(ctx)
 	} else {
+		return
+	}
+	r.wifiMonitorAccess.Lock()
+	closed := r.wifiMonitorClosed
+	r.wifiMonitorAccess.Unlock()
+	if closed {
 		return
 	}
 	r.onWIFIStateChanged(state)
@@ -498,6 +610,21 @@ func (r *NetworkManager) ResetNetwork(ctx context.Context) {
 	r.router.ResetNetwork()
 }
 
+func (r *NetworkManager) FlushSystemDNSCache() {
+	r.interfaceUpdateAccess.Lock()
+	started := r.startedCtx != nil
+	r.interfaceUpdateAccess.Unlock()
+	if !started {
+		return
+	}
+	for _, inbound := range r.inbound.Inbounds() {
+		flusher, isFlusher := inbound.(adapter.SystemDNSCacheFlusher)
+		if isFlusher {
+			flusher.FlushSystemDNSCache()
+		}
+	}
+}
+
 func (r *NetworkManager) ReleaseMemory(ctx context.Context) {
 	r.ResetNetwork(ctx)
 	for _, outbound := range r.outbound.Outbounds() {
@@ -517,8 +644,33 @@ func (r *NetworkManager) notifyInterfaceUpdate(_ *control.Interface, _ int) {
 	}
 }
 
+func (r *NetworkManager) notifyBindInterfaceUpdate(interfaces []control.Interface) {
+	var bindInterface *control.Interface
+	bindInterfaceIndex := slices.IndexFunc(interfaces, func(it control.Interface) bool {
+		return it.Name == r.defaultOptions.BindInterface && it.Flags&net.FlagUp != 0
+	})
+	if bindInterfaceIndex != -1 {
+		bindInterface = &interfaces[bindInterfaceIndex]
+	}
+	r.interfaceUpdateAccess.Lock()
+	defer r.interfaceUpdateAccess.Unlock()
+	if !tun.InterfaceChanged(r.bindInterface.Load(), bindInterface) {
+		return
+	}
+	r.bindInterface.Store(bindInterface)
+	r.networkResetPending = true
+	if r.startedCtx != nil {
+		r.dispatchInterfaceUpdateLocked()
+	}
+}
+
 func (r *NetworkManager) dispatchInterfaceUpdateLocked() {
-	defaultInterface := r.interfaceMonitor.DefaultInterface()
+	var defaultInterface *control.Interface
+	if !r.autoDetectInterface && r.defaultOptions.BindInterface != "" {
+		defaultInterface = r.bindInterface.Load()
+	} else {
+		defaultInterface = r.interfaceMonitor.DefaultInterface()
+	}
 	if defaultInterface == nil {
 		r.pauseManager.NetworkPause()
 		r.logger.Error("missing default interface")

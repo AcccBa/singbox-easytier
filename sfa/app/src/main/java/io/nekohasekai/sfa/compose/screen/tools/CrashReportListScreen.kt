@@ -45,7 +45,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.triggerGoPanic
 import io.nekohasekai.sfa.BuildConfig
 import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.bg.CrashReportManager
@@ -111,7 +111,7 @@ fun CrashReportListScreen(navController: NavController) {
                                     onClick = {
                                         menuExpanded = false
                                         crashTriggerExpanded = false
-                                        Libbox.triggerGoPanic()
+                                        triggerGoPanic()
                                     },
                                 )
                                 DropdownMenuItem(
@@ -240,6 +240,11 @@ fun CrashReportListScreen(navController: NavController) {
                                             containerColor = MaterialTheme.colorScheme.primary,
                                         )
                                     }
+                                } else {
+                                    null
+                                },
+                                trailingContent = if (report.isLeak) {
+                                    { Text(stringResource(R.string.crash_report_leak)) }
                                 } else {
                                     null
                                 },

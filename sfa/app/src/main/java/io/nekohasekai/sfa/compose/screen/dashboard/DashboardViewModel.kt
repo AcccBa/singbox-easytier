@@ -1,9 +1,13 @@
 package io.nekohasekai.sfa.compose.screen.dashboard
 
 import androidx.lifecycle.viewModelScope
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.OutboundGroup
 import io.nekohasekai.libbox.StatusMessage
+import io.nekohasekai.libbox.checkConfig
+import io.nekohasekai.libbox.formatBytes
+import io.nekohasekai.libbox.newStandaloneCommandClient
+import io.nekohasekai.sfa.Application
+import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.bg.BoxService
 import io.nekohasekai.sfa.compose.base.BaseViewModel
 import io.nekohasekai.sfa.compose.base.UiEvent
@@ -24,8 +28,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import java.io.File
@@ -164,9 +170,9 @@ class DashboardViewModel :
                 )
             }.distinctUntilChanged().collect { target ->
                 if (target.connect) {
-                    connectCommandClient()
+                    commandClient.connect()
                 } else {
-                    disconnectCommandClient()
+                    commandClient.disconnect()
                 }
             }
         }
@@ -213,16 +219,12 @@ class DashboardViewModel :
                     return@launch
                 }
 
-                val notes = Libbox.newStandaloneCommandClient().deprecatedNotes
-                if (notes.hasNext()) {
-                    val notesList = mutableListOf<DashboardUiState.DeprecatedNote>()
-                    while (notes.hasNext()) {
-                        val note = notes.next()
-                        notesList.add(
-                            DashboardUiState.DeprecatedNote(
-                                message = note.message(),
-                                migrationLink = note.migrationLink,
-                            ),
+                val notes = checkNotNull(newStandaloneCommandClient()).use { it.getDeprecatedNotes() }
+                if (notes.isNotEmpty()) {
+                    val notesList = notes.map { note ->
+                        DashboardUiState.DeprecatedNote(
+                            message = note.message,
+                            migrationLink = note.migrationLink,
                         )
                     }
                     withContext(Dispatchers.Main) {
@@ -286,26 +288,7 @@ class DashboardViewModel :
                 val profile = ProfileManager.get(profileId) ?: return@launch
 
                 Settings.selectedProfile = profileId
-
-                // Check if service is running
-                if (_serviceStatus.value == Status.Started) {
-                    val restart = Settings.rebuildServiceMode()
-                    if (restart) {
-                        // Need full restart
-                        BoxService.stop()
-                        sendGlobalEvent(UiEvent.RequestReconnectService)
-                        for (i in 0 until 30) {
-                            if (_serviceStatus.value == Status.Stopped) {
-                                break
-                            }
-                            delay(100L)
-                        }
-                        sendGlobalEvent(UiEvent.RequestStartService)
-                    } else {
-                        // Just reload
-                        Libbox.newStandaloneCommandClient().serviceReload()
-                    }
-                }
+                applySelectedProfile()
 
                 withContext(Dispatchers.Main) {
                     loadProfiles()
@@ -314,6 +297,27 @@ class DashboardViewModel :
                 sendError(e)
             } finally {
                 updateState { copy(isLoading = false) }
+            }
+        }
+    }
+
+    private suspend fun applySelectedProfile() {
+        if (_serviceStatus.value != Status.Started) return
+        if (Settings.detectServiceMode() == Settings.serviceMode) {
+            checkNotNull(newStandaloneCommandClient()).use { it.serviceReload() }
+            return
+        }
+        BoxService.stop()
+        withTimeoutOrNull(3000L) {
+            _serviceStatus.first { it != Status.Started }
+        }
+        withContext(Dispatchers.Main) {
+            // The service ignores start requests until it has fully stopped,
+            // so defer the restart to the Stopped status update.
+            if (_serviceStatus.value == Status.Stopped) {
+                sendGlobalEvent(UiEvent.RequestStartService)
+            } else {
+                pendingToggle = true
             }
         }
     }
@@ -364,7 +368,7 @@ class DashboardViewModel :
             try {
                 // Fetch remote config
                 val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }
-                Libbox.checkConfig(content)
+                checkConfig(content)
 
                 // Check if content changed
                 val file = File(profile.typed.path)
@@ -377,6 +381,14 @@ class DashboardViewModel :
                 // Update last updated time
                 profile.typed.lastUpdated = Date()
                 ProfileManager.update(profile)
+
+                if (contentChanged && profile.id == Settings.selectedProfile) {
+                    try {
+                        applySelectedProfile()
+                    } catch (e: Exception) {
+                        sendError(e)
+                    }
+                }
 
                 // Reload profiles
                 loadProfiles()
@@ -391,15 +403,8 @@ class DashboardViewModel :
                     delay(1500)
                     updateState { copy(updatedProfileId = null) }
                 }
-
-                // Restart service if this is the selected profile and content changed
-                if (contentChanged && profile.id == Settings.selectedProfile) {
-                    withContext(Dispatchers.Main) {
-                        sendGlobalEvent(UiEvent.RequestReconnectService)
-                    }
-                }
             } catch (e: Exception) {
-                sendErrorMessage("Failed to update profile: ${e.message}")
+                sendErrorMessage(Application.application.getString(R.string.failed_update_profile, e.message))
                 // Clear updating state on error
                 withContext(Dispatchers.Main) {
                     updateState { copy(updatingProfileId = null) }
@@ -488,9 +493,6 @@ class DashboardViewModel :
                 if (isRemote) {
                     return
                 }
-                if (AppLifecycleObserver.isForeground.value) {
-                    connectCommandClient()
-                }
                 reloadSystemProxyStatus()
                 reloadStartedAt()
             }
@@ -499,7 +501,6 @@ class DashboardViewModel :
                 if (isRemote) {
                     return
                 }
-                disconnectCommandClient()
                 updateState {
                     copy(
                         hasGroups = false,
@@ -527,22 +528,10 @@ class DashboardViewModel :
         }
     }
 
-    private fun connectCommandClient() {
-        viewModelScope.launch(Dispatchers.IO) {
-            commandClient.connect()
-        }
-    }
-
-    private fun disconnectCommandClient() {
-        viewModelScope.launch(Dispatchers.IO) {
-            commandClient.disconnect()
-        }
-    }
-
     private fun reloadStartedAt() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val startedAt = Libbox.newStandaloneCommandClient().startedAt
+                val startedAt = checkNotNull(newStandaloneCommandClient()).use { it.getStartedAt() }
                 withContext(Dispatchers.Main) {
                     updateState {
                         copy(serviceStartTime = startedAt)
@@ -556,7 +545,7 @@ class DashboardViewModel :
     private fun reloadSystemProxyStatus() {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val status = Libbox.newStandaloneCommandClient().systemProxyStatus
+                val status = checkNotNull(newStandaloneCommandClient()).use { it.getSystemProxyStatus() }
                 withContext(Dispatchers.Main) {
                     updateState {
                         copy(
@@ -578,7 +567,7 @@ class DashboardViewModel :
             try {
                 updateState { copy(systemProxySwitching = true) }
                 Settings.systemProxyEnabled = enabled
-                Libbox.newStandaloneCommandClient().setSystemProxyEnabled(enabled)
+                checkNotNull(newStandaloneCommandClient()).use { it.setSystemProxyEnabled(enabled) }
                 delay(1000L)
                 withContext(Dispatchers.Main) {
                     updateState {
@@ -598,7 +587,7 @@ class DashboardViewModel :
     fun selectClashMode(mode: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                CommandTarget.standaloneClient().setClashMode(mode)
+                CommandTarget.useStandaloneClient { it.setClashMode(mode) }
                 // Update UI state directly without reconnecting
                 withContext(Dispatchers.Main) {
                     updateState {
@@ -644,19 +633,19 @@ class DashboardViewModel :
                 val newDownlinkHistory = (downlinkHistory.drop(1) + status.downlink.toFloat())
 
                 // Format the total values
-                val newUplinkTotal = Libbox.formatBytes(status.uplinkTotal)
-                val newDownlinkTotal = Libbox.formatBytes(status.downlinkTotal)
+                val newUplinkTotal = formatBytes(status.uplinkTotal)
+                val newDownlinkTotal = formatBytes(status.downlinkTotal)
 
                 copy(
-                    memory = Libbox.formatBytes(status.memory),
+                    memory = formatBytes(status.memory),
                     goroutines = status.goroutines.toString(),
                     // Only set trafficVisible to true, never back to false from status updates
                     trafficVisible = if (status.trafficAvailable) true else trafficVisible,
                     connectionsCount = status.connectionsIn,
                     connectionsIn = status.connectionsIn.toString(),
                     connectionsOut = status.connectionsOut.toString(),
-                    uplink = "${Libbox.formatBytes(status.uplink)}/s",
-                    downlink = "${Libbox.formatBytes(status.downlink)}/s",
+                    uplink = "${formatBytes(status.uplink)}/s",
+                    downlink = "${formatBytes(status.downlink)}/s",
                     // Only update total values if they've actually changed
                     uplinkTotal = if (newUplinkTotal != uplinkTotal) newUplinkTotal else uplinkTotal,
                     downlinkTotal = if (newDownlinkTotal != downlinkTotal) newDownlinkTotal else downlinkTotal,

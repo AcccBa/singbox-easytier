@@ -22,11 +22,6 @@ dependencyResolutionManagement {
             }
         }
         maven { url = uri("https://jitpack.io") }
-        maven {
-            url = uri("https://central.sonatype.com/repository/maven-snapshots/")
-            mavenContent { snapshotsOnly() }
-            content { includeGroup("io.github.sagernet") }
-        }
     }
 }
 rootProject.name = "sing-box"

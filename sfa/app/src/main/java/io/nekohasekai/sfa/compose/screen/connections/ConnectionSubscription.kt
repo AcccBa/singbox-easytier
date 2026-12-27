@@ -1,95 +1,190 @@
 package io.nekohasekai.sfa.compose.screen.connections
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
-import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
-/** Each attempt owns its callbacks and queue; cancelling it also discards queued native events. */
-internal class ConnectionSubscription<E>(
-    private val createClient: (CoroutineScope, Listener<E>) -> Client,
+/**
+ * Tracks bounded exponential backoff for recoverable local connection-stream errors.
+ * Native ConnectionEvents are applied synchronously in the callback so borrowed FFI
+ * handles never outlive the callback; retries simply reconnect for a fresh snapshot.
+ */
+internal class ConnectionRetryBackoff(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val initialDelayMillis: Long = 1_000L,
+    private val maxDelayMillis: Long = 30_000L,
+    private val healthyWindowMillis: Long = 30_000L,
 ) {
-    interface Client {
-        fun connect()
-        fun disconnect()
+    private val access = Any()
+    private var retryDelay = initialDelayMillis
+    private var firstEventAt: Long? = null
+
+    fun reset() {
+        synchronized(access) {
+            retryDelay = initialDelayMillis
+            firstEventAt = null
+        }
     }
 
-    interface Listener<E> {
-        fun onEvent(event: E)
-        fun onFailure(failure: Failure)
-    }
-
-    class Failure(message: String, val retryable: Boolean = true) : Exception(message)
-
-    suspend fun collect(
-        createConsumer: () -> suspend (List<E>) -> Unit,
-        onFailure: (Failure) -> Unit,
-    ) {
-        var retryDelay = 1_000L
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val consume = createConsumer()
-            var firstEventAt: Long? = null
-            try {
-                collectAttempt { events ->
-                    consume(events)
-                    if (firstEventAt == null) firstEventAt = nowMillis()
-                }
-            } catch (failure: Failure) {
-                currentCoroutineContext().ensureActive()
-                onFailure(failure)
-                if (!failure.retryable) return
-                // A handshake alone does not make a repeatedly failing stream healthy.
-                if (firstEventAt?.let { nowMillis() - it >= 30_000L } == true) {
-                    retryDelay = 1_000L
-                }
-                delay(retryDelay)
-                retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
+    fun onEventReceived() {
+        synchronized(access) {
+            if (firstEventAt == null) {
+                firstEventAt = nowMillis()
             }
         }
     }
 
-    private suspend fun collectAttempt(consume: suspend (List<E>) -> Unit) = coroutineScope {
-        val events = Channel<E>(64)
-        val pendingFailure = AtomicReference<Failure?>()
-        val listener = object : Listener<E> {
-            override fun onEvent(event: E) {
-                val result = events.trySend(event)
-                if (result.isFailure && !result.isClosed) {
-                    // Incremental events cannot be dropped: obtain a fresh snapshot instead.
-                    onFailure(Failure("Connection event queue overflow"))
-                }
+    fun nextRetryDelayMillis(message: String, isRemote: Boolean): Long? {
+        if (!isRetryableConnectionError(message, isRemote)) {
+            return null
+        }
+        synchronized(access) {
+            // A handshake alone does not make a repeatedly failing stream healthy.
+            if (firstEventAt?.let { nowMillis() - it >= healthyWindowMillis } == true) {
+                retryDelay = initialDelayMillis
             }
+            firstEventAt = null
+            val delay = retryDelay
+            retryDelay = (retryDelay * 2).coerceAtMost(maxDelayMillis)
+            return delay
+        }
+    }
+}
 
-            override fun onFailure(failure: Failure) {
-                // The first failure determines retry policy, including terminal errors.
-                if (pendingFailure.compareAndSet(null, failure)) {
-                    events.close(failure)
-                }
-            }
+internal data class SessionErrorOutcome(
+    val revision: Long,
+    val retryDelayMillis: Long?,
+    val isRemote: Boolean,
+)
+
+/**
+ * Owns per-attempt connection stores and guards every callback against stale sessions.
+ * Revision publication and retry accounting happen inside the generation-validated critical
+ * section so delayed handle teardown outside the lock can never regress the published
+ * revision or corrupt backoff state for a newer session.
+ */
+internal class ConnectionSessionManager<S>(
+    private val closeStore: (S) -> Unit,
+) {
+    private class Session<S>(
+        val generation: Long,
+        val isRemote: Boolean,
+        var store: S? = null,
+    )
+
+    private val lock = Any()
+    private var generation = 0L
+    private var revision = 0L
+    private var activeSession: Session<S>? = null
+    private val _revisionUpdates = MutableStateFlow(0L)
+    val revisionUpdates: StateFlow<Long> = _revisionUpdates.asStateFlow()
+
+    private fun publishRevisionLocked(): Long {
+        val next = ++revision
+        _revisionUpdates.update { current -> maxOf(current, next) }
+        return next
+    }
+
+    fun beginSession(isRemote: Boolean, retryBackoff: ConnectionRetryBackoff? = null): Pair<Long, Long> {
+        val previousStore: S?
+        val newGeneration: Long
+        val newRevision: Long
+        synchronized(lock) {
+            previousStore = activeSession?.store
+            newGeneration = ++generation
+            activeSession = Session(newGeneration, isRemote)
+            retryBackoff?.reset()
+            newRevision = publishRevisionLocked()
         }
-        val client = createClient(this, listener)
-        try {
-            client.connect()
-            while (true) {
-                val first = events.receive()
-                pendingFailure.get()?.let { throw it }
-                val batch = mutableListOf(first)
-                // Bound each batch as well as the queue so a busy producer cannot starve UI work.
-                while (batch.size < 64) {
-                    batch.add(events.tryReceive().getOrNull() ?: break)
-                }
-                pendingFailure.get()?.let { throw it }
-                consume(batch)
-            }
-        } finally {
-            events.cancel()
-            client.disconnect()
+        if (previousStore != null) {
+            closeStore(previousStore)
         }
+        return newGeneration to newRevision
+    }
+
+    fun clearActiveSession(retryBackoff: ConnectionRetryBackoff? = null): Long {
+        val previousStore: S?
+        val newRevision: Long
+        synchronized(lock) {
+            previousStore = activeSession?.store
+            generation++
+            activeSession = null
+            retryBackoff?.reset()
+            newRevision = publishRevisionLocked()
+        }
+        if (previousStore != null) {
+            closeStore(previousStore)
+        }
+        return newRevision
+    }
+
+    fun isCurrent(sessionGeneration: Long): Boolean = synchronized(lock) {
+        activeSession?.generation == sessionGeneration
+    }
+
+    fun currentRevision(): Long = synchronized(lock) { revision }
+
+    fun applyEvent(
+        sessionGeneration: Long,
+        createStore: () -> S,
+        apply: (S) -> Unit,
+        retryBackoff: ConnectionRetryBackoff? = null,
+    ): Long? = synchronized(lock) {
+        val session = activeSession ?: return null
+        if (session.generation != sessionGeneration) return null
+        val store = session.store ?: createStore().also { session.store = it }
+        apply(store)
+        retryBackoff?.onEventReceived()
+        publishRevisionLocked()
+    }
+
+    fun onSessionDisconnected(sessionGeneration: Long): Long? {
+        val detachedStore: S?
+        val newRevision: Long
+        synchronized(lock) {
+            val session = activeSession ?: return null
+            if (session.generation != sessionGeneration) return null
+            detachedStore = session.store
+            session.store = null
+            newRevision = publishRevisionLocked()
+        }
+        if (detachedStore != null) {
+            closeStore(detachedStore)
+        }
+        return newRevision
+    }
+
+    fun onSessionError(
+        sessionGeneration: Long,
+        message: String,
+        retryBackoff: ConnectionRetryBackoff,
+    ): SessionErrorOutcome? {
+        val detachedStore: S?
+        val newRevision: Long
+        val isRemote: Boolean
+        val delayMillis: Long?
+        synchronized(lock) {
+            val session = activeSession ?: return null
+            if (session.generation != sessionGeneration) return null
+            isRemote = session.isRemote
+            detachedStore = session.store
+            session.store = null
+            delayMillis = retryBackoff.nextRetryDelayMillis(message, isRemote)
+            if (delayMillis == null) {
+                generation++
+                activeSession = null
+            }
+            newRevision = publishRevisionLocked()
+        }
+        if (detachedStore != null) {
+            closeStore(detachedStore)
+        }
+        return SessionErrorOutcome(newRevision, delayMillis, isRemote)
+    }
+
+    fun <R> withActiveStore(block: (S) -> R): R? = synchronized(lock) {
+        activeSession?.store?.let(block)
     }
 }
 

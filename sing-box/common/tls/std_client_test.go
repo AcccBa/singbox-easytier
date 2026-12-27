@@ -96,3 +96,32 @@ func TestSTDClientCertificateServerNameWithIPServerName(t *testing.T) {
 	require.NoError(t, <-serverResult)
 	require.Empty(t, serverTLS.ConnectionState().ServerName)
 }
+
+func TestSTDClientRejectsWildcardCertificateServerName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts option.OutboundTLSOptions
+	}{
+		{
+			name: "certificate_server_name_star",
+			opts: option.OutboundTLSOptions{
+				Enabled:               true,
+				ServerName:            "sni.example",
+				CertificateServerName: "*",
+			},
+		},
+		{
+			name: "certificate_server_name_star_with_spaces",
+			opts: option.OutboundTLSOptions{
+				Enabled:               true,
+				ServerName:            "sni.example",
+				CertificateServerName: " * ",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewSTDClient(context.Background(), logger.NOP(), "", tc.opts)
+			require.ErrorIs(t, err, errInvalidCertificateServerName)
+		})
+	}
+}

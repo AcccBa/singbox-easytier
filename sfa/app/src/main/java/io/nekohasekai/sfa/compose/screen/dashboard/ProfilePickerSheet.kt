@@ -52,14 +52,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.nekohasekai.libbox.Libbox
-import io.nekohasekai.libbox.ProfileContent
+import io.nekohasekai.libbox.generateRemoteProfileImportLink
 import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.compose.component.qr.QRCodeDialog
 import io.nekohasekai.sfa.compose.util.ProfileIcons
@@ -67,6 +65,7 @@ import io.nekohasekai.sfa.compose.util.QRCodeGenerator
 import io.nekohasekai.sfa.compose.util.RelativeTimeFormatter
 import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.TypedProfile
+import io.nekohasekai.sfa.ktx.encodeContent
 import io.nekohasekai.sfa.ktx.shareProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -167,13 +166,12 @@ fun ProfilePickerSheet(
     if (showQRCodeDialog && qrCodeProfile != null) {
         val profile = qrCodeProfile!!
         val link = remember(profile) {
-            Libbox.generateRemoteProfileImportLink(
+            generateRemoteProfileImportLink(
                 profile.name,
                 profile.typed.remoteURL,
             )
         }
-        val surfaceColor = MaterialTheme.colorScheme.surface.toArgb()
-        val qrBitmap = QRCodeGenerator.rememberPrimaryBitmap(link, backgroundColor = surfaceColor)
+        val qrBitmap = QRCodeGenerator.rememberPrimaryBitmap(link, backgroundColor = MaterialTheme.colorScheme.surface)
 
         QRCodeDialog(
             bitmap = qrBitmap,
@@ -183,25 +181,6 @@ fun ProfilePickerSheet(
             },
         )
     }
-}
-
-private suspend fun createProfileContent(profile: Profile): ByteArray {
-    val content = ProfileContent()
-    content.name = profile.name
-    when (profile.typed.type) {
-        TypedProfile.Type.Local -> {
-            content.type = Libbox.ProfileTypeLocal
-        }
-        TypedProfile.Type.Remote -> {
-            content.type = Libbox.ProfileTypeRemote
-        }
-    }
-    content.config = java.io.File(profile.typed.path).readText()
-    content.remotePath = profile.typed.remoteURL
-    content.autoUpdate = profile.typed.autoUpdate
-    content.autoUpdateInterval = profile.typed.autoUpdateInterval
-    content.lastUpdated = profile.typed.lastUpdated.time
-    return content.encode()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -238,7 +217,7 @@ private fun ProfilePickerRow(
         if (uri != null) {
             coroutineScope.launch(Dispatchers.IO) {
                 try {
-                    val profileData = createProfileContent(profile)
+                    val profileData = profile.encodeContent()
                     context.contentResolver.openOutputStream(uri)?.use { outputStream ->
                         outputStream.write(profileData)
                     }
@@ -267,7 +246,7 @@ private fun ProfilePickerRow(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(8.dp),
         color = when {
-            isDragging -> MaterialTheme.colorScheme.tertiaryContainer
+            isDragging -> MaterialTheme.colorScheme.surfaceContainerHighest
             isSelected -> if (isSystemInDarkTheme()) {
                 lerp(
                     MaterialTheme.colorScheme.surfaceContainerLow,
@@ -316,7 +295,7 @@ private fun ProfilePickerRow(
                     text = profile.name,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -330,7 +309,7 @@ private fun ProfilePickerRow(
                         )
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
 

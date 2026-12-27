@@ -8,6 +8,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -18,14 +20,15 @@ import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.MutableLiveData
-import go.Seq
 import io.nekohasekai.libbox.CommandServer
 import io.nekohasekai.libbox.CommandServerHandler
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.Notification
 import io.nekohasekai.libbox.OverrideOptions
 import io.nekohasekai.libbox.PlatformInterface
 import io.nekohasekai.libbox.SystemProxyStatus
+import io.nekohasekai.libbox.discardPowerReportDraft
+import io.nekohasekai.libbox.newCommandServer
+import io.nekohasekai.libbox.promoteOOMDraft
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.R
 import io.nekohasekai.sfa.compose.MainActivity
@@ -35,6 +38,7 @@ import io.nekohasekai.sfa.constant.Status
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.ktx.hasPermission
+import io.nekohasekai.sfa.utils.AppLanguage
 import io.nekohasekai.sfa.vendor.Vendor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -46,14 +50,18 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 
 class BoxService(private val service: Service, private val platformInterface: PlatformInterface) : CommandServerHandler {
     companion object {
@@ -63,11 +71,41 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         @Volatile
         private var activeService: BoxService? = null
 
+        @JvmOverloads
         @OptIn(DelicateCoroutinesApi::class)
-        fun start() = GlobalScope.launch(Dispatchers.Main.immediate) {
-            Settings.dataStore.initialize()
-            val intent = Intent(Application.application, Settings.serviceClass())
-            ContextCompat.startForegroundService(Application.application, intent)
+        fun start(shouldStart: () -> Boolean = { true }) = GlobalScope.launch(Dispatchers.Main.immediate) {
+            try {
+                startNow(shouldStart)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "start foreground service", e)
+            }
+        }
+
+        internal suspend fun startNow(shouldStart: () -> Boolean = { true }): Boolean = runStartForegroundService(
+            prepareStart = {
+                Settings.dataStore.initialize()
+                withContext(Dispatchers.IO) {
+                    Settings.rebuildServiceMode()
+                }
+            },
+            shouldStart = shouldStart,
+            startService = {
+                val intent = Intent(Application.application, Settings.serviceClass())
+                ContextCompat.startForegroundService(Application.application, intent)
+            },
+        )
+
+        internal suspend fun runStartForegroundService(
+            prepareStart: suspend () -> Unit,
+            shouldStart: () -> Boolean,
+            startService: () -> Unit,
+        ): Boolean {
+            prepareStart()
+            if (!shouldStart()) return false
+            startService()
+            return true
         }
 
         fun stop() {
@@ -78,51 +116,100 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             )
         }
 
+        private suspend fun isCommandSocketReachable(socketFile: File): Boolean = withContext(Dispatchers.IO) {
+            if (!socketFile.exists()) return@withContext false
+            val socket = LocalSocket()
+            try {
+                socket.connect(LocalSocketAddress(socketFile.path, LocalSocketAddress.Namespace.FILESYSTEM))
+                true
+            } catch (_: IOException) {
+                false
+            } finally {
+                runCatching { socket.close() }
+            }
+        }
+
+        private suspend fun isServiceRunningOrReachable(
+            isServiceActive: () -> Boolean,
+            isSocketReachable: suspend () -> Boolean,
+        ): Boolean {
+            if (isServiceActive()) return true
+            if (isSocketReachable()) return true
+            // Recheck activeService after the suspending socket probe in case a service started mid-probe.
+            return isServiceActive()
+        }
+
+        internal suspend fun stopAndWaitInternal(
+            isServiceActive: () -> Boolean,
+            isSocketReachable: suspend () -> Boolean,
+            sendStop: () -> Unit,
+            waitStep: suspend () -> Unit = { delay(100) },
+            maxAttempts: Int = 150,
+            timeoutMessage: () -> String = { "Timeout waiting for VPN service to stop" },
+        ) {
+            if (!isServiceRunningOrReachable(isServiceActive, isSocketReachable)) {
+                return
+            }
+            sendStop()
+            repeat(maxAttempts) {
+                waitStep()
+                if (!isServiceRunningOrReachable(isServiceActive, isSocketReachable)) {
+                    return
+                }
+            }
+            error(timeoutMessage())
+        }
+
         suspend fun stopAndWait() {
             val commandSocket = File(Application.application.filesDir, "command.sock")
-            if (activeService == null && !commandSocket.exists()) return
-            stop()
-            repeat(150) {
-                delay(100)
-                if (activeService == null && !commandSocket.exists()) return
-            }
-            error(Application.application.getString(R.string.error_stop_vpn_timeout))
+            stopAndWaitInternal(
+                isServiceActive = { activeService != null },
+                isSocketReachable = { isCommandSocketReachable(commandSocket) },
+                sendStop = ::stop,
+                timeoutMessage = { Application.application.getString(R.string.error_stop_vpn_timeout) },
+            )
         }
     }
 
+    private val fileDescriptorLock = Any()
+
+    @Volatile
     var fileDescriptor: ParcelFileDescriptor? = null
+
+    internal fun replaceFileDescriptor(newFd: ParcelFileDescriptor?) {
+        val previous = synchronized(fileDescriptorLock) {
+            val old = fileDescriptor
+            fileDescriptor = newFd
+            old
+        }
+        if (previous != null && previous !== newFd) {
+            runCatching { previous.close() }
+        }
+    }
+
+    private fun takeFileDescriptor(): ParcelFileDescriptor? = synchronized(fileDescriptorLock) {
+        val current = fileDescriptor
+        fileDescriptor = null
+        current
+    }
 
     private val status = MutableLiveData(Status.Stopped)
     private val binder = ServiceBinder(status)
     private val notification = ServiceNotification(status, service)
-    private var commandServerInstance: CommandServer? = null
-    private val commandServer: CommandServer
-        get() = checkNotNull(commandServerInstance)
-
-    @Volatile
-    private var commandServerReady = false
-
+    private val commandServerLock = Any()
+    private var commandServer: CommandServer? = null
+    private val reloadGate = ServiceReloadGate()
+    private val serviceOperationMutex = Mutex()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val startup = ServiceStartTask(serviceScope)
     private var stopJob: Job? = null
     private var shutdownComplete = false
     private var destroyed = false
     private val idleModeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val idleModeUpdates = Channel<Boolean>(Channel.UNLIMITED)
 
-    init {
-        idleModeScope.launch {
-            for (idle in idleModeUpdates) {
-                if (!commandServerReady) continue
-                val commandServer = commandServerInstance ?: continue
-                if (idle) {
-                    commandServer.pause()
-                } else {
-                    commandServer.wake()
-                }
-            }
-        }
-    }
+    @Volatile
+    private var idleModeUpdates: Channel<Boolean>? = null
+    private var idleModeJob: Job? = null
 
     private var receiverRegistered = false
     private val receiver =
@@ -144,16 +231,33 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
     private suspend fun startCommandServer() {
         currentCoroutineContext().ensureActive()
-        Libbox.promoteOOMDraft()
-        Libbox.discardPowerReportDraft()
+        AppLanguage.applyCoreLocale(service)
+        promoteOOMDraft()
+        discardPowerReportDraft()
         currentCoroutineContext().ensureActive()
-        val commandServer = CommandServer(this, platformInterface)
-        // Retain ownership even if start() fails or finishes after cancellation.
-        commandServerInstance = commandServer
+        val commandServer = checkNotNull(newCommandServer(this, platformInterface))
+        try {
+            commandServer.start()
+        } catch (e: Throwable) {
+            commandServer.use { it.goClose() }
+            throw e
+        }
+        val updates = Channel<Boolean>(Channel.UNLIMITED)
+        val job = idleModeScope.launch {
+            for (idle in updates) {
+                if (idle) {
+                    commandServer.pause()
+                } else {
+                    commandServer.wake()
+                }
+            }
+        }
+        synchronized(commandServerLock) {
+            this.commandServer = commandServer
+            idleModeUpdates = updates
+            idleModeJob = job
+        }
         currentCoroutineContext().ensureActive()
-        commandServer.start()
-        currentCoroutineContext().ensureActive()
-        commandServerReady = true
     }
 
     private var lastProfileName = ""
@@ -186,24 +290,14 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
             DefaultNetworkMonitor.start()
             currentCoroutineContext().ensureActive()
+            if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled && Settings.perAppProxyManagedMode) {
+                AppChangeReceiver.reconcileManagedListIfNeeded()
+                currentCoroutineContext().ensureActive()
+            }
 
+            val server = synchronized(commandServerLock) { commandServer } ?: return
             try {
-                commandServer.startOrReloadService(
-                    content,
-                    OverrideOptions().apply {
-                        autoRedirect = Settings.autoRedirect
-                        if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
-                            val appList = Settings.getEffectivePerAppProxyList()
-                            if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
-                                includePackage =
-                                    PlatformInterfaceWrapper.StringArray((appList + Application.application.packageName).iterator())
-                            } else {
-                                excludePackage =
-                                    PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
-                            }
-                        }
-                    },
-                )
+                server.startOrReloadService(content, overrideOptions())
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -213,7 +307,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             }
 
             currentCoroutineContext().ensureActive()
-            if (commandServer.needWIFIState()) {
+            if (server.needWIFIState()) {
                 val wifiPermission =
                     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
                         android.Manifest.permission.ACCESS_FINE_LOCATION
@@ -241,14 +335,33 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     override fun serviceStop() {
-        notification.close()
-        status.postValue(Status.Starting)
-        val pfd = fileDescriptor
-        if (pfd != null) {
-            pfd.close()
-            fileDescriptor = null
+        runBlocking(Dispatchers.IO) {
+            if (!reloadGate.enterReload()) return@runBlocking
+            try {
+                reloadGate.withInterruptingLock(
+                    mutex = serviceOperationMutex,
+                    interruptNative = {
+                        synchronized(commandServerLock) {
+                            if (reloadGate.isStopping()) null else commandServer
+                        }?.let(::closeService)
+                    },
+                ) {
+                    if (reloadGate.isStopping()) return@withInterruptingLock
+                    withContext(Dispatchers.Main.immediate) {
+                        if (reloadGate.isStopping()) return@withContext
+                        notification.close()
+                        status.value = Status.Starting
+                    }
+                    if (reloadGate.isStopping()) return@withInterruptingLock
+                    takeFileDescriptor()?.close()
+                    synchronized(commandServerLock) {
+                        if (reloadGate.isStopping()) null else commandServer
+                    }?.let(::closeService)
+                }
+            } finally {
+                reloadGate.exitReload()
+            }
         }
-        closeService()
     }
 
     override fun serviceReload() {
@@ -258,88 +371,124 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     suspend fun serviceReload0() {
-        val selectedProfileId = Settings.selectedProfile
-        if (selectedProfileId == -1L) {
-            stopAndAlert(Alert.EmptyConfiguration)
-            return
-        }
-
-        val profile = ProfileManager.get(selectedProfileId)
-        if (profile == null) {
-            stopAndAlert(Alert.EmptyConfiguration)
-            return
-        }
-
-        val content = File(profile.typed.path).readText()
-        if (content.isBlank()) {
-            stopAndAlert(Alert.EmptyConfiguration)
-            return
-        }
-        lastProfileName = profile.name
+        if (!reloadGate.enterReload()) return
         try {
-            commandServer.startOrReloadService(
-                content,
-                OverrideOptions().apply {
-                    autoRedirect = Settings.autoRedirect
-                    if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
-                        val appList = Settings.getEffectivePerAppProxyList()
-                        if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
-                            includePackage = PlatformInterfaceWrapper.StringArray((appList + Application.application.packageName).iterator())
-                        } else {
-                            excludePackage = PlatformInterfaceWrapper.StringArray((appList - Application.application.packageName).iterator())
-                        }
-                    }
-                },
-            )
-        } catch (e: Exception) {
-            stopAndAlert(Alert.CreateService, e.message)
-            return
-        }
-
-        if (commandServer.needWIFIState()) {
-            val wifiPermission =
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                    android.Manifest.permission.ACCESS_FINE_LOCATION
-                } else {
-                    android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+            serviceOperationMutex.withLock {
+                if (reloadGate.isStopping()) return
+                val selectedProfileId = Settings.selectedProfile
+                if (selectedProfileId == -1L) {
+                    stopAndAlert(Alert.EmptyConfiguration)
+                    return
                 }
-            if (!service.hasPermission(wifiPermission)) {
-                stopAndAlert(Alert.RequestLocationPermission)
-                return
+
+                val profile = ProfileManager.get(selectedProfileId)
+                if (profile == null) {
+                    stopAndAlert(Alert.EmptyConfiguration)
+                    return
+                }
+
+                val content = File(profile.typed.path).readText()
+                if (content.isBlank()) {
+                    stopAndAlert(Alert.EmptyConfiguration)
+                    return
+                }
+                if (reloadGate.isStopping()) return
+                lastProfileName = profile.name
+                if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled && Settings.perAppProxyManagedMode) {
+                    AppChangeReceiver.reconcileManagedListIfNeeded()
+                }
+                if (reloadGate.isStopping()) return
+                val server = synchronized(commandServerLock) {
+                    if (reloadGate.isStopping()) null else commandServer
+                } ?: return
+                try {
+                    server.startOrReloadService(content, overrideOptions())
+                } catch (e: Exception) {
+                    if (!reloadGate.isStopping()) {
+                        stopAndAlert(Alert.CreateService, e.message)
+                    }
+                    return
+                }
+
+                if (reloadGate.isStopping()) return
+                if (server.needWIFIState()) {
+                    val wifiPermission =
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                            android.Manifest.permission.ACCESS_FINE_LOCATION
+                        } else {
+                            android.Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                        }
+                    if (!service.hasPermission(wifiPermission)) {
+                        stopAndAlert(Alert.RequestLocationPermission)
+                        return
+                    }
+                }
+            }
+        } finally {
+            reloadGate.exitReload()
+        }
+    }
+
+    private fun overrideOptions(): OverrideOptions {
+        var includePackage = emptyList<String>()
+        var excludePackage = emptyList<String>()
+        if (Vendor.isPerAppProxyAvailable() && Settings.perAppProxyEnabled) {
+            val appList = Settings.getEffectivePerAppProxyList()
+            if (Settings.getEffectivePerAppProxyMode() == Settings.PER_APP_PROXY_INCLUDE) {
+                includePackage = (appList + Application.application.packageName).toList()
+            } else {
+                excludePackage = (appList - Application.application.packageName).toList()
             }
         }
+        return OverrideOptions(Settings.autoRedirect, includePackage, excludePackage)
     }
 
-    override fun getSystemProxyStatus(): SystemProxyStatus? {
-        val status = SystemProxyStatus()
-        if (service is VPNService) {
-            status.available = service.systemProxyAvailable
-            status.enabled = service.systemProxyEnabled
-        }
-        return status
+    override fun getSystemProxyStatus(): SystemProxyStatus = if (service is VPNService) {
+        SystemProxyStatus(service.systemProxyAvailable, service.systemProxyEnabled)
+    } else {
+        SystemProxyStatus(available = false, enabled = false)
     }
 
-    override fun setSystemProxyEnabled(isEnabled: Boolean) {
+    override fun setSystemProxyEnabled(enabled: Boolean) {
         serviceReload()
     }
 
     @RequiresApi(Build.VERSION_CODES.M)
     private fun serviceUpdateIdleMode() {
-        if (commandServerReady) {
-            idleModeUpdates.trySend(Application.powerManager.isDeviceIdleMode)
-        }
+        idleModeUpdates?.trySend(Application.powerManager.isDeviceIdleMode)
     }
 
     private fun stopService() {
         requestStop()
     }
 
-    private fun closeService() {
-        val commandServer = commandServerInstance ?: return
+    private suspend fun closeCommandServer() {
+        val updates: Channel<Boolean>?
+        val job: Job?
+        val server: CommandServer?
+        synchronized(commandServerLock) {
+            updates = idleModeUpdates
+            idleModeUpdates = null
+            job = idleModeJob
+            idleModeJob = null
+            server = commandServer
+            commandServer = null
+        }
+        updates?.cancel()
+        job?.cancelAndJoin()
+        if (server != null) {
+            closeService(server)
+            server.use {
+                it.goClose()
+            }
+        }
+    }
+
+    private fun closeService(server: CommandServer) {
         runCatching {
-            commandServer.closeService()
+            server.closeService()
         }.onFailure {
-            commandServer.setError("android: close service: ${it.message}")
+            server.setError("android: close service: ${it.message}")
         }
     }
 
@@ -352,6 +501,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             if (stopJob?.isActive == true) return@launch
             if (!destroyed && status.value == Status.Stopped && type == null) return@launch
             status.value = Status.Stopping
+            reloadGate.beginStop()
             val startupJob = if (destroyed) startup.destroy() else startup.cancel()
             if (receiverRegistered) {
                 service.unregisterReceiver(receiver)
@@ -363,11 +513,20 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                     callback.onServiceAlert(type.ordinal, message)
                 }
             }
-            // Native calls are not cancellable. Wait for the startup job to
-            // return before closing any resources it may still be creating.
+            // Interrupt any in-flight native start/reload before waiting for it to
+            // unwind, and only close TUN / command server once it has exited.
             stopJob = serviceScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    startupJob?.join()
+                    reloadGate.awaitDrain(
+                        awaitStartup = startupJob?.let { job ->
+                            {
+                                job.join()
+                            }
+                        },
+                        interruptNative = {
+                            synchronized(commandServerLock) { commandServer }?.let(::closeService)
+                        },
+                    )
                     releaseResources()
                     if (clearStartedByUser) {
                         cleanup("persist service stop") {
@@ -395,17 +554,13 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     }
 
     private suspend fun releaseResources() {
-        commandServerReady = false
-        val pfd = fileDescriptor
-        fileDescriptor = null
+        val pfd = takeFileDescriptor()
         cleanup("close TUN") { pfd?.close() }
-        val server = commandServerInstance
-        if (server != null) {
-            cleanup("stop network monitor") { DefaultNetworkMonitor.stop() }
-            cleanup("close core service") { server.closeService() }
-            cleanup("close command server") { server.close() }
-            commandServerInstance = null
-            cleanup("discard power report draft") { Libbox.discardPowerReportDraft() }
+        val hadServer = synchronized(commandServerLock) { commandServer != null }
+        cleanup("stop network monitor") { DefaultNetworkMonitor.stop() }
+        if (hadServer) {
+            cleanup("close command server") { closeCommandServer() }
+            cleanup("discard power report draft") { discardPowerReportDraft() }
             cleanup("refresh power reports") { PowerReportManager.refresh() }
         }
     }
@@ -446,6 +601,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         if (status.value != Status.Stopped) return Service.START_NOT_STICKY
         status.value = Status.Starting
         shutdownComplete = false
+        reloadGate.reset()
         activeService = this
 
         if (!receiverRegistered) {
@@ -464,7 +620,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }
 
         startup.start(
-            initialize = { Application.application.awaitLibboxInitialization() },
+            initialize = { Application.application.setupLibbox() },
             startService = {
                 Settings.startedByUser = true
                 try {
@@ -486,10 +642,14 @@ class BoxService(private val service: Service, private val platformInterface: Pl
     internal fun onBind(): IBinder = binder
 
     internal fun onDestroy() {
-        val wasRunning = status.value != Status.Stopped || commandServerInstance != null
+        val wasRunning = status.value != Status.Stopped || synchronized(commandServerLock) { commandServer != null }
         destroyed = true
+        reloadGate.beginStop()
         startup.destroy()
-        idleModeUpdates.cancel()
+        val updates = synchronized(commandServerLock) {
+            idleModeUpdates.also { idleModeUpdates = null }
+        }
+        updates?.cancel()
         idleModeScope.cancel()
         if (receiverRegistered) {
             service.unregisterReceiver(receiver)
@@ -518,10 +678,10 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 .setOnlyAlertOnce(true).setSmallIcon(R.drawable.ic_menu)
                 .setCategory(NotificationCompat.CATEGORY_EVENT)
                 .setPriority(NotificationCompat.PRIORITY_HIGH).setAutoCancel(true)
-        if (!notification.subtitle.isNullOrBlank()) {
+        if (notification.subtitle.isNotBlank()) {
             builder.setContentInfo(notification.subtitle)
         }
-        if (!notification.openURL.isNullOrBlank()) {
+        if (notification.openURL.isNotBlank()) {
             builder.setContentIntent(
                 PendingIntent.getActivity(
                     service,
@@ -564,8 +724,8 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         }.start()
     }
 
-    override fun writeDebugMessage(message: String?) {
-        Log.d("sing-box", message!!)
+    override fun writeDebugMessage(message: String) {
+        Log.d("sing-box", message)
     }
 
     override fun connectSSHAgent(): Int = -1

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/sagernet/sing-box/option"
 	tun "github.com/sagernet/sing-tun"
 )
 
@@ -50,27 +51,31 @@ func TestAndroidVPNRouteBypassPreservesRouteAddress(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, bypass := range []bool{false, true} {
-				platform := &tunOptions{Options: options, routeRanges: routeRanges, androidVPNRouteBypass: bypass}
-				if platform.GetAndroidVPNRouteBypass() != bypass {
-					t.Fatal("lost platform route bypass flag")
+			read := func(values []RoutePrefix) []netip.Prefix {
+				var result []netip.Prefix
+				for _, value := range values {
+					addr := netip.MustParseAddr(value.Address)
+					result = append(result, netip.PrefixFrom(addr, int(value.Prefix)))
 				}
-				read := func(iterator RoutePrefixIterator) []netip.Prefix {
-					var result []netip.Prefix
-					for iterator.HasNext() {
-						result = append(result, netip.MustParsePrefix(iterator.Next().String()))
-					}
-					return result
+				return result
+			}
+			for _, bypass := range []bool{false, true} {
+				platform, err := newTunOptions(options, option.TunPlatformOptions{}, bypass)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if platform.AndroidVPNRouteBypass != bypass {
+					t.Fatal("lost platform route bypass flag")
 				}
 				for _, pair := range []struct {
 					got  []netip.Prefix
 					want []netip.Prefix
 				}{
-					{read(platform.GetInet4RouteAddress()), options.Inet4RouteAddress},
-					{read(platform.GetInet6RouteAddress()), options.Inet6RouteAddress},
-					{read(platform.GetInet4RouteExcludeAddress()), options.Inet4RouteExcludeAddress},
-					{read(platform.GetInet6RouteExcludeAddress()), options.Inet6RouteExcludeAddress},
-					{append(read(platform.GetInet4RouteRange()), read(platform.GetInet6RouteRange())...), routeRanges},
+					{read(platform.Inet4RouteAddress), options.Inet4RouteAddress},
+					{read(platform.Inet6RouteAddress), options.Inet6RouteAddress},
+					{read(platform.Inet4RouteExcludeAddress), options.Inet4RouteExcludeAddress},
+					{read(platform.Inet6RouteExcludeAddress), options.Inet6RouteExcludeAddress},
+					{append(read(platform.Inet4RouteRange), read(platform.Inet6RouteRange)...), routeRanges},
 				} {
 					if !slices.Equal(pair.got, pair.want) {
 						t.Fatalf("bypass=%v: routes %v, want %v", bypass, pair.got, pair.want)

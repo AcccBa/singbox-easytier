@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/sagernet/cors"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/trafficcontrol"
 	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
@@ -26,6 +28,8 @@ import (
 	"github.com/sagernet/sing-box/option"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 	"github.com/sagernet/ws"
@@ -119,9 +123,16 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		externalUIHTTPClient:      options.ExternalUIHTTPClient,
 		externalUIUpdateInterval:  updateInterval,
 		cacheFile:                 service.FromContext[adapter.CacheFile](ctx),
-
-		//nolint:staticcheck
-		externalUIDownloadDetour: options.ExternalUIDownloadDetour,
+	}
+	err := adapter.BindOutboundReference(ctx, options.ExternalUIDownloadDetour, &s.externalUIDownloadDetour) //nolint:staticcheck
+	if err != nil {
+		return nil, err
+	}
+	if options.ExternalUIHTTPClient != nil {
+		err = adapter.BindOutboundReference(ctx, options.ExternalUIHTTPClient.Detour, nil)
+		if err != nil {
+			return nil, err
+		}
 	}
 	//goland:noinspection GoDeprecation
 	//nolint:staticcheck
@@ -139,7 +150,7 @@ func NewServer(ctx context.Context, logFactory log.ObservableFactory, options op
 		AllowPrivateNetwork: options.AccessControlAllowPrivateNetwork,
 		MaxAge:              300,
 	})
-	chiRouter.Use(cors.Handler)
+	chiRouter.Use(cors.Handler, webSocketOrigin)
 	chiRouter.Group(func(r chi.Router) {
 		r.Use(authentication(options.Secret))
 		r.Get("/", hello(options.ExternalUI != ""))
@@ -212,7 +223,7 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 			}
 		}
-		s.checkAndDownloadExternalUI(forceUpdate)
+		s.checkAndDownloadExternalUIContext(endpoint.ContextWithStartupDial(s.ctx), forceUpdate)
 		if s.externalUI != "" && s.externalUIUpdateInterval > 0 {
 			s.updateDone = make(chan struct{})
 			go s.loopUpdate()
@@ -222,7 +233,7 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			err      error
 		)
 		for range 3 {
-			listener, err = net.Listen("tcp", s.httpServer.Addr)
+			listener, err = net.Listen(M.NetworkFromNetAddr(N.NetworkTCP, M.ParseSocksaddr(s.httpServer.Addr).Addr), s.httpServer.Addr)
 			if runtime.GOOS == "android" && errors.Is(err, syscall.EADDRINUSE) {
 				time.Sleep(100 * time.Millisecond)
 				continue
@@ -242,6 +253,21 @@ func (s *Server) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		}()
 	}
 	return nil
+}
+
+func webSocketOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if r.Header.Get("Upgrade") == "websocket" && origin != "" && w.Header().Get("Access-Control-Allow-Origin") == "" {
+			originURL, err := url.Parse(origin)
+			if err != nil || !strings.EqualFold(originURL.Host, r.Host) {
+				render.Status(r, http.StatusForbidden)
+				render.JSON(w, r, ErrForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func externalUICacheMatchesURL(savedExternalUI *adapter.SavedBinary, downloadURLHash [32]byte) bool {

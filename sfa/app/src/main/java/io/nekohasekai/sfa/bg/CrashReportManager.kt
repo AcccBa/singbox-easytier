@@ -1,11 +1,15 @@
 package io.nekohasekai.sfa.bg
 
-import io.nekohasekai.libbox.Libbox
+import android.os.FileObserver
+import io.nekohasekai.libbox.goVersion
+import io.nekohasekai.libbox.version
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.BuildConfig
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -18,17 +22,18 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import io.nekohasekai.libbox.createZipArchive as libboxCreateZipArchive
 
 data class CrashReport(
     val id: String,
     val date: Date,
     val directory: File,
     val isRead: Boolean,
+    val isLeak: Boolean,
 )
 
 data class CrashReportFile(
     val kind: Kind,
-    val displayName: String,
     val file: File,
 ) {
     enum class Kind {
@@ -36,6 +41,9 @@ data class CrashReportFile(
         GO_LOG,
         JVM_LOG,
         CONFIG,
+        LEAK,
+        RUNTIME,
+        PROFILE,
     }
 }
 
@@ -51,7 +59,10 @@ object CrashReportManager {
 
     private lateinit var workingDir: File
     private lateinit var baseDir: File
-    private val reportsMutex = Mutex()
+    private lateinit var reportsDir: File
+    private lateinit var observer: FileObserver
+    private val reportDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val scope = CoroutineScope(reportDispatcher)
     private val reportFilesMutex = Mutex()
 
     private val _reports = MutableStateFlow<List<CrashReport>>(emptyList())
@@ -62,7 +73,16 @@ object CrashReportManager {
     fun install(workingDir: File, baseDir: File) {
         this.workingDir = workingDir
         this.baseDir = baseDir
+        reportsDir = File(workingDir, CRASH_REPORTS_DIR_NAME)
+        reportsDir.mkdirs()
         archivePendingJvmCrashReport()
+        @Suppress("DEPRECATION")
+        observer = object : FileObserver(reportsDir.path, FileObserver.MOVED_TO) {
+            override fun onEvent(event: Int, path: String?) {
+                scope.launch { refresh() }
+            }
+        }
+        observer.startWatching()
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             writePendingJvmCrashReport(thread, throwable)
@@ -71,6 +91,7 @@ object CrashReportManager {
     }
 
     private fun writePendingJvmCrashReport(thread: Thread, throwable: Throwable) {
+        if (!::workingDir.isInitialized) return
         try {
             val writer = StringWriter()
             throwable.printStackTrace(PrintWriter(writer))
@@ -84,8 +105,8 @@ object CrashReportManager {
                 put("appVersion", BuildConfig.VERSION_CODE.toString())
                 put("appMarketingVersion", BuildConfig.VERSION_NAME)
                 runCatching {
-                    put("coreVersion", Libbox.version())
-                    put("goVersion", Libbox.goVersion())
+                    put("coreVersion", version())
+                    put("goVersion", goVersion())
                 }
             }
             File(workingDir, PENDING_JVM_METADATA_FILE_NAME).writeText(metadata.toString())
@@ -93,10 +114,8 @@ object CrashReportManager {
         }
     }
 
-    suspend fun refresh() = withContext(Dispatchers.IO) {
-        reportsMutex.withLock {
-            publishReports(scanCrashReports())
-        }
+    suspend fun refresh() = withContext(reportDispatcher) {
+        publishReports(scanCrashReports())
     }
 
     private fun archivePendingJvmCrashReport() {
@@ -130,9 +149,8 @@ object CrashReportManager {
     }
 
     private fun scanCrashReports(): List<CrashReport> {
-        val crashReportsDir = File(workingDir, CRASH_REPORTS_DIR_NAME)
-        if (!crashReportsDir.isDirectory) return emptyList()
-        val directories = crashReportsDir.listFiles { file -> file.isDirectory } ?: return emptyList()
+        if (!::reportsDir.isInitialized || !reportsDir.isDirectory) return emptyList()
+        val directories = reportsDir.listFiles { file -> file.isDirectory } ?: return emptyList()
         return directories.mapNotNull { dir ->
             val date = parseTimestamp(dir.name) ?: return@mapNotNull null
             CrashReport(
@@ -140,35 +158,37 @@ object CrashReportManager {
                 date = date,
                 directory = dir,
                 isRead = File(dir, READ_MARKER_FILE_NAME).exists(),
+                isLeak = runCatching {
+                    JSONObject(File(dir, METADATA_FILE_NAME).readText()).optString("kind") == "leak"
+                }.getOrDefault(false),
             )
         }.sortedByDescending { it.date }
     }
 
     fun availableFiles(report: CrashReport): List<CrashReportFile> {
         val files = mutableListOf<CrashReportFile>()
-        val metadataFile = File(report.directory, METADATA_FILE_NAME)
-        if (metadataFile.exists()) {
-            files.add(CrashReportFile(CrashReportFile.Kind.METADATA, "Metadata", metadataFile))
+        fun addFile(kind: CrashReportFile.Kind, name: String) {
+            val file = File(report.directory, name)
+            if (file.isFile) files.add(CrashReportFile(kind, file))
         }
-        val goLogFile = File(report.directory, GO_LOG_FILE_NAME)
-        if (goLogFile.exists()) {
-            files.add(CrashReportFile(CrashReportFile.Kind.GO_LOG, "Go Crash Log", goLogFile))
+        addFile(CrashReportFile.Kind.METADATA, METADATA_FILE_NAME)
+        addFile(CrashReportFile.Kind.GO_LOG, GO_LOG_FILE_NAME)
+        addFile(CrashReportFile.Kind.JVM_LOG, JVM_LOG_FILE_NAME)
+        if (report.isLeak) {
+            addFile(CrashReportFile.Kind.LEAK, "leak.txt")
+            addFile(CrashReportFile.Kind.RUNTIME, "runtime.json")
+            report.directory.listFiles { file -> file.isFile && file.extension == "pb" }?.sortedBy { it.name }?.forEach { file ->
+                files.add(CrashReportFile(CrashReportFile.Kind.PROFILE, file))
+            }
         }
-        val jvmLogFile = File(report.directory, JVM_LOG_FILE_NAME)
-        if (jvmLogFile.exists()) {
-            files.add(CrashReportFile(CrashReportFile.Kind.JVM_LOG, "JVM Crash Log", jvmLogFile))
-        }
-        val configFile = File(report.directory, CONFIG_FILE_NAME)
-        if (configFile.exists()) {
-            files.add(CrashReportFile(CrashReportFile.Kind.CONFIG, "Configuration", configFile))
-        }
+        addFile(CrashReportFile.Kind.CONFIG, CONFIG_FILE_NAME)
         return files
     }
 
     fun loadFileContent(file: CrashReportFile): String {
         if (!file.file.exists()) return ""
         val content = file.file.readText()
-        if (file.kind == CrashReportFile.Kind.METADATA) {
+        if (file.kind == CrashReportFile.Kind.METADATA || file.kind == CrashReportFile.Kind.RUNTIME) {
             return runCatching {
                 JSONObject(content).toString(2)
             }.getOrDefault(content)
@@ -176,37 +196,33 @@ object CrashReportManager {
         return content
     }
 
-    suspend fun markAsRead(report: CrashReport) = withContext(Dispatchers.IO) {
-        reportsMutex.withLock {
-            if (!report.directory.isDirectory) return@withLock
-            val readMarker = File(report.directory, READ_MARKER_FILE_NAME)
-            if (!readMarker.exists()) {
-                readMarker.createNewFile()
-            }
-            if (_reports.value.none { it.id == report.id && !it.isRead }) return@withLock
-            publishReports(
-                _reports.value.map {
-                    if (it.id == report.id) it.copy(isRead = true) else it
-                },
-            )
+    suspend fun markAsRead(report: CrashReport) = withContext(reportDispatcher) {
+        if (!report.directory.isDirectory) return@withContext
+        val readMarker = File(report.directory, READ_MARKER_FILE_NAME)
+        if (!readMarker.exists()) {
+            readMarker.createNewFile()
+        }
+        if (_reports.value.none { it.id == report.id && !it.isRead }) return@withContext
+        publishReports(
+            _reports.value.map {
+                if (it.id == report.id) it.copy(isRead = true) else it
+            },
+        )
+    }
+
+    suspend fun delete(report: CrashReport) = reportFilesMutex.withLock {
+        withContext(reportDispatcher) {
+            report.directory.deleteRecursively()
+            publishReports(_reports.value.filter { it.id != report.id })
         }
     }
 
-    suspend fun delete(report: CrashReport) = withContext(Dispatchers.IO) {
-        reportFilesMutex.withLock {
-            reportsMutex.withLock {
-                report.directory.deleteRecursively()
-                publishReports(_reports.value.filter { it.id != report.id })
+    suspend fun deleteAll() = reportFilesMutex.withLock {
+        withContext(reportDispatcher) {
+            if (::reportsDir.isInitialized) {
+                reportsDir.listFiles()?.forEach { it.deleteRecursively() }
             }
-        }
-    }
-
-    suspend fun deleteAll() = withContext(Dispatchers.IO) {
-        reportFilesMutex.withLock {
-            reportsMutex.withLock {
-                File(workingDir, CRASH_REPORTS_DIR_NAME).deleteRecursively()
-                publishReports(emptyList())
-            }
+            publishReports(emptyList())
         }
     }
 
@@ -227,18 +243,17 @@ object CrashReportManager {
                 File(strippedDir, GO_LOG_FILE_NAME).delete()
                 File(strippedDir, JVM_LOG_FILE_NAME).delete()
             }
-            Libbox.createZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
+            libboxCreateZipArchive(strippedDir.path, zipFile.path, useAgeEncryption)
             zipFile
         }
     }
 
     private fun nextAvailableReportDir(date: Date): File {
-        val crashReportsDir = File(workingDir, CRASH_REPORTS_DIR_NAME)
         val baseName = newTimestampFormat().format(date)
         var index = 0
         while (true) {
             val suffix = if (index == 0) "" else "-$index"
-            val dir = File(crashReportsDir, baseName + suffix)
+            val dir = File(reportsDir, baseName + suffix)
             if (!dir.exists()) return dir
             index++
         }

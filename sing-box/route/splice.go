@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/iponly"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common"
@@ -71,6 +72,17 @@ func unwrapSpliceTarget(conn any, allowOffload bool) (spliceTarget, bool) {
 				target.offload = offload
 				return target, true
 			}
+		}
+		ipOnlyConn, isIPOnly := conn.(*iponly.PacketConn)
+		if isIPOnly {
+			// Do not unwrap a PacketConn carrying a dynamic per-packet filter
+			// (e.g. endpoint local-address rejection); otherwise endpoint-independent
+			// UDP NAT splicing could send later packets to local endpoint addresses.
+			if ipOnlyConn.HasFilter() {
+				return spliceTarget{}, false
+			}
+			conn = ipOnlyConn.Upstream()
+			continue
 		}
 		readerWithUpstream, isReaderWithUpstream := conn.(N.ReaderWithUpstream)
 		if !isReaderWithUpstream || !readerWithUpstream.ReaderReplaceable() {

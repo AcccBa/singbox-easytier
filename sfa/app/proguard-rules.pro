@@ -21,6 +21,8 @@
 #-renamesourcefileattribute SourceFile
 
 -keep class com.itsaky.androidide.treesitter.** { *; }
+-keep class io.nekohasekai.sfa.xposed.XposedInit* { *; }
+-keep class io.nekohasekai.sfa.vendor.ShizukuPrivilegedService { public <init>(); }
 
 # These compile-time stubs must retain their framework names so the boot
 # classloader resolves Android's real hidden Binder interfaces at runtime.
@@ -32,15 +34,10 @@
 -keep class io.nekohasekai.sfa.xposed.XposedInit { public *; }
 -keep class io.nekohasekai.sfa.xposed.XposedLegacyInit { public *; }
 
-# --- 内嵌 EasyTier 的 JNI 绑定层（本仓新增 2026-10-19）---
-# 背景：aar 以 implementation(files("libs/libbox.aar")) 引入（app/build.gradle.kts:191-193）。
-# 诚实校正（2026-10-19 实测）：加这两条规则之后，产物 sha256 与加之前**完全一致**
-#       （342e0465de466952316de0cfe6fae023b228496b29b50b1a5ca3d46a9dabb1b0，两次不同 runner 同源码），
-#       ⇒ 绑定类此前就被 R8 保留，aar 的 consumer 规则确实生效了。
-#       早先那句"扁平依赖不合并 consumer 规则、绑定层被改名、侥幸能跑"是错的，错因是把"0 命中"当证据而
-#       符号名两次都查错（先用了老包名 unified/infra，又漏了 go.Seq$Proxy 里的 $）。
-# 结论：以下两条当前是**纯保险**——若哪天 AGP 不再合并 aar 的 consumer 规则，它们会接管；对产物无副作用。
-# 包名依据：sing-box/experimental/libbox/*.go 全为 `package libbox`（74 文件），gomobile 未用 -javapackage
-#       ⇒ Java 包名即 Go 包名。需保的是绑定层 libbox.** 与运行时 go.**。
--keep class go.** { *; }
--keep class libbox.** { *; }
+# --- 内嵌 EasyTier 的绑定层（本仓维护说明，2026-12-27 改写）---
+# 历史：2026-10-19 曾加 `-keep class go.** / libbox.**`，针对 gomobile 绑定层。
+# 实测校正：加与不加产物 sha256 完全一致（342e0465…，两次不同 runner 同源码）
+#       => aar 自带的 consumer 规则确实生效，绑定类本来就被 R8 保留。
+# 现状：本基线 libbox 改由 `go tool sing-ffi` 出包，Java 包名已不是 `libbox.**`，
+#       那两条 gomobile 专属 keep 属空转，故撤除；继续依赖 aar 的 consumer 规则。
+# 若将来产物出现绑定类被改名的症状，再按 sing-ffi 实际生成的包名补 keep。

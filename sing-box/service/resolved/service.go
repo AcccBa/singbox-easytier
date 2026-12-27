@@ -6,9 +6,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
-	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	boxService "github.com/sagernet/sing-box/adapter/service"
@@ -119,7 +117,7 @@ func (i *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				return E.New("multiple resolved service are not supported")
 			}
 		}
-		systemBus, err := dbus.SystemBus()
+		systemBus, err := dbus.ConnectSystemBus()
 		if err != nil {
 			return err
 		}
@@ -133,10 +131,6 @@ func (i *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if err != nil {
 			return err
 		}
-		scope.Add(func() error {
-			_, releaseErr := systemBus.ReleaseName("org.freedesktop.resolve1")
-			return releaseErr
-		})
 		switch reply {
 		case dbus.RequestNameReplyPrimaryOwner:
 		case dbus.RequestNameReplyExists:
@@ -163,15 +157,7 @@ func (i *Service) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 func (i *Service) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	metadata.Inbound = i.Tag()
 	metadata.InboundType = i.Type()
-	metadata.Destination = M.Socksaddr{}
-	for {
-		conn.SetReadDeadline(time.Now().Add(C.DNSTimeout))
-		err := dnsOutbound.HandleStreamDNSRequest(ctx, i.dnsRouter, conn, metadata)
-		if err != nil {
-			N.CloseOnHandshakeFailure(conn, onClose, err)
-			return
-		}
-	}
+	N.CloseOnHandshakeFailure(conn, onClose, dnsOutbound.NewDNSConnection(ctx, i.dnsRouter, conn, metadata))
 }
 
 func (i *Service) NewPacket(buffer *buf.Buffer, oob []byte, source M.Socksaddr) {
@@ -226,56 +212,4 @@ func (i *Service) onNetworkUpdate() {
 			i.deleteCallback(link)
 		}
 	}
-}
-
-func (conf *TransportLink) nameList(ndots int, name string) []string {
-	search := common.Filter(common.Map(common.Filter(conf.domain, func(it LinkDomain) bool {
-		return !it.RoutingOnly
-	}), func(it LinkDomain) string {
-		return mDNS.Fqdn(it.Domain)
-	}), func(it string) bool {
-		return it != "."
-	})
-
-	l := len(name)
-	rooted := l > 0 && name[l-1] == '.'
-	if l > 254 || l == 254 && !rooted {
-		return nil
-	}
-
-	if rooted {
-		if avoidDNS(name) {
-			return nil
-		}
-		return []string{name}
-	}
-
-	hasNdots := strings.Count(name, ".") >= ndots
-	name += "."
-	// l++
-
-	names := make([]string, 0, 1+len(search))
-	if hasNdots && !avoidDNS(name) {
-		names = append(names, name)
-	}
-	for _, suffix := range search {
-		fqdn := name + suffix
-		if !avoidDNS(fqdn) && len(fqdn) <= 254 {
-			names = append(names, fqdn)
-		}
-	}
-	if !hasNdots && !avoidDNS(name) {
-		names = append(names, name)
-	}
-	return names
-}
-
-func avoidDNS(name string) bool {
-	if name == "" {
-		return true
-	}
-	if name[len(name)-1] == '.' {
-		name = name[:len(name)-1]
-	}
-	return strings.HasSuffix(name, ".onion")
 }

@@ -26,7 +26,7 @@ func TestPreMatchQUICCacheDomainRule(t *testing.T) {
 		router, metadata := newPreMatchQUICRouter(t, time.Minute)
 		sniffAction := &R.RuleActionSniff{}
 		if cached {
-			router.cacheQUICSniff(metadata.Source, metadata.Destination, "example.com")
+			router.cacheQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination, "example.com")
 		} else {
 			// The QUIC parser has its own packet fixtures; exercise the successful
 			// sniff result entering the pre-match cache and rule pipeline here.
@@ -51,7 +51,7 @@ func TestPreMatchQUICCacheDomainRule(t *testing.T) {
 		}
 		result := router.PreMatch(metadata, quicShortPacket())
 		require.Equal(t, adapter.PreMatchDrop, result.Action)
-		host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+		host, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 		require.True(t, loaded)
 		require.Equal(t, "example.com", host)
 	}
@@ -71,7 +71,7 @@ func TestPreMatchQUICFlowCacheClose(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			router, metadata := newPreMatchQUICRouter(t, 30*time.Millisecond)
-			router.cacheQUICSniff(metadata.Source, metadata.Destination, "example.com")
+			router.cacheQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination, "example.com")
 			group := &preMatchQUICGroup{
 				quicCloseGroup: &quicCloseGroup{group: interrupt.NewGroup()},
 				selected:       &preMatchQUICOutbound{},
@@ -92,7 +92,7 @@ func TestPreMatchQUICFlowCacheClose(t *testing.T) {
 			tracker.AttachFlow(handle)
 			require.Eventually(t, func() bool { return router.quicSniffCache.Len() == 0 }, time.Second, time.Millisecond)
 			if testCase.newerHost {
-				router.cacheQUICSniff(metadata.Source, metadata.Destination, "new.example")
+				router.cacheQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination, "new.example")
 			}
 			if testCase.closedCache {
 				router.quicSniffCache.Close()
@@ -105,14 +105,14 @@ func TestPreMatchQUICFlowCacheClose(t *testing.T) {
 			}
 			require.Equal(t, 1, group.removals)
 			group.group.Interrupt(true)
-			host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+			host, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 			require.Equal(t, !testCase.closedCache, loaded)
 			if testCase.newerHost {
 				require.Equal(t, "new.example", host)
 			} else if loaded {
 				require.Equal(t, "example.com", host)
 			}
-			_, wrongKey := router.lookupQUICSniff(metadata.Source, M.ParseSocksaddr("192.0.2.1:443"))
+			_, wrongKey := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, M.ParseSocksaddr("192.0.2.1:443"))
 			require.False(t, wrongKey)
 			// A repeated completion must not resurrect an expired cache entry.
 			require.Eventually(t, func() bool { return router.quicSniffCache.Len() == 0 }, time.Second, time.Millisecond)

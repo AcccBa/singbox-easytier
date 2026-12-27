@@ -14,48 +14,87 @@ import io.nekohasekai.sfa.xposed.hooks.XposedApi
 import io.nekohasekai.sfa.xposed.hooks.XposedUnhook
 import java.lang.reflect.Method
 
-class HookPackageManagerGetInstalledPackages(private val api: XposedApi, private val classLoader: ClassLoader) : XHook {
+class HookPackageManagerGetInstalledPackages internal constructor(
+    private val api: XposedApi,
+    private val classLoader: ClassLoader,
+    private val sdkInt: Int,
+    private val logInfo: (String) -> Unit,
+    private val logWarn: (String, Throwable?) -> Unit,
+    private val logError: (String) -> Unit,
+    private val logUriWarn: (String, Throwable?) -> Unit = logWarn,
+    private val logUriError: (String, Throwable) -> Unit = { message, error -> logWarn(message, error) },
+) : XHook {
+    constructor(api: XposedApi, classLoader: ClassLoader) : this(
+        api = api,
+        classLoader = classLoader,
+        sdkInt = Build.VERSION.SDK_INT,
+        logInfo = { message -> HookErrorStore.i(SOURCE, message) },
+        logWarn = { message, error -> HookErrorStore.w(SOURCE, message, error) },
+        logError = { message -> HookErrorStore.e(SOURCE, message) },
+        logUriWarn = { message, error -> HookErrorStore.w(UriPermissionScope.SOURCE, message, error) },
+        logUriError = { message, error -> HookErrorStore.e(UriPermissionScope.SOURCE, message, error) },
+    )
+
     private companion object {
         private const val SOURCE = "HookPMGetInstalledPackages"
         private const val PER_USER_RANGE = 100000
     }
 
+    private val uriPermissions = UriPermissionScope(
+        api = api,
+        classLoader = classLoader,
+        sdkInt = sdkInt,
+        logWarn = logUriWarn,
+        logError = logUriError,
+    )
+
+    @Volatile
+    private var allTargetsHooked = false
+
     @Volatile
     private var lastPackageNameClass: Class<*>? = null
     private var getPackageNameMethod: Method? = null
 
+    override fun isInstalled(): Boolean = allTargetsHooked
+
     override fun injectHook() {
         val hooked = ArrayList<String>()
-        val sdk = Build.VERSION.SDK_INT
-        when {
+        val filterHooked = when {
             // VANILLA_ICE_CREAM
-            sdk >= 35 -> {
-                hookAppsFilter33Plus(hooked)
-                hookArchivedPackageInternal(hooked)
+            sdkInt >= 35 -> {
+                val appsFilterHooked = hookAppsFilter33Plus(hooked)
+                val archivedHooked = hookArchivedPackageInternal(hooked)
+                appsFilterHooked && archivedHooked
             }
-            sdk >= Build.VERSION_CODES.TIRAMISU -> {
+            sdkInt >= Build.VERSION_CODES.TIRAMISU -> {
                 hookAppsFilter33Plus(hooked)
             }
-            sdk >= Build.VERSION_CODES.R -> {
+            sdkInt >= Build.VERSION_CODES.R -> {
                 hookAppsFilter30(hooked)
             }
             else -> {
                 hookPmsLegacy(hooked)
             }
         }
-        if (hooked.isNotEmpty()) {
-            HookErrorStore.i(SOURCE, "Hooked hide applist: ${hooked.joinToString()}")
+        val uriHooked = if (hooked.isNotEmpty() && sdkInt >= Build.VERSION_CODES.Q) {
+            uriPermissions.install(hooked)
         } else {
-            HookErrorStore.w(SOURCE, "Hide applist hook not applied")
+            true
+        }
+        allTargetsHooked = filterHooked && uriHooked
+        if (hooked.isNotEmpty()) {
+            logInfo("Hooked hide applist: ${hooked.joinToString()}")
+        } else {
+            logWarn("Hide applist hook not applied", null)
         }
     }
 
-    private fun hookAppsFilter33Plus(hooked: MutableList<String>) {
+    private fun hookAppsFilter33Plus(hooked: MutableList<String>): Boolean {
         val cls = api.findClassIfExists("com.android.server.pm.AppsFilterBase", classLoader)
             ?: api.findClassIfExists("com.android.server.pm.AppsFilterImpl", classLoader)
         if (cls == null) {
-            HookErrorStore.e(SOURCE, "Class com.android.server.pm.AppsFilterBase not found")
-            return
+            logError("Class com.android.server.pm.AppsFilterBase not found")
+            return false
         }
         val unhooks = try {
             api.hookAllMethods(
@@ -64,29 +103,28 @@ class HookPackageManagerGetInstalledPackages(private val api: XposedApi, private
                 object : SafeMethodHook(SOURCE) {
                     override fun beforeHook(param: MethodHookParam) {
                         val callingUid = param.args[1] as Int
-                        val callerPackages = getCallerPackages(callingUid) ?: return
-                        val target = param.args[3]!!
-                        val targetPackage = extractPackageName(target) ?: return
-                        if (shouldHidePackage(callingUid, callerPackages, targetPackage)) {
+                        if (shouldFilterApplication(callingUid, param.args[3], param.args.last() as Int)) {
                             param.result = true
                         }
                     }
                 },
             )
         } catch (e: Throwable) {
-            HookErrorStore.w(SOURCE, "Skip ${cls.simpleName}.shouldFilterApplication: ${e.message}", e)
+            logWarn("Skip ${cls.simpleName}.shouldFilterApplication: ${e.message}", e)
             emptySet<XposedUnhook>()
         }
         if (unhooks.isNotEmpty()) {
             hooked.add("${cls.simpleName}.shouldFilterApplication")
+            return true
         }
+        return false
     }
 
-    private fun hookAppsFilter30(hooked: MutableList<String>) {
+    private fun hookAppsFilter30(hooked: MutableList<String>): Boolean {
         val cls = api.findClassIfExists("com.android.server.pm.AppsFilter", classLoader)
         if (cls == null) {
-            HookErrorStore.e(SOURCE, "Class com.android.server.pm.AppsFilter not found")
-            return
+            logError("Class com.android.server.pm.AppsFilter not found")
+            return false
         }
         val unhooks = try {
             api.hookAllMethods(
@@ -95,29 +133,28 @@ class HookPackageManagerGetInstalledPackages(private val api: XposedApi, private
                 object : SafeMethodHook(SOURCE) {
                     override fun beforeHook(param: MethodHookParam) {
                         val callingUid = param.args[0] as Int
-                        val callerPackages = getCallerPackages(callingUid) ?: return
-                        val target = param.args[2]!!
-                        val targetPackage = extractPackageName(target) ?: return
-                        if (shouldHidePackage(callingUid, callerPackages, targetPackage)) {
+                        if (shouldFilterApplication(callingUid, param.args[2], param.args.last() as Int)) {
                             param.result = true
                         }
                     }
                 },
             )
         } catch (e: Throwable) {
-            HookErrorStore.w(SOURCE, "Skip AppsFilter.shouldFilterApplication: ${e.message}", e)
+            logWarn("Skip AppsFilter.shouldFilterApplication: ${e.message}", e)
             emptySet<XposedUnhook>()
         }
         if (unhooks.isNotEmpty()) {
             hooked.add("AppsFilter.shouldFilterApplication")
+            return true
         }
+        return false
     }
 
-    private fun hookArchivedPackageInternal(hooked: MutableList<String>) {
+    private fun hookArchivedPackageInternal(hooked: MutableList<String>): Boolean {
         val cls = api.findClassIfExists("com.android.server.pm.PackageManagerService", classLoader)
         if (cls == null) {
-            HookErrorStore.e(SOURCE, "Class com.android.server.pm.PackageManagerService not found")
-            return
+            logError("Class com.android.server.pm.PackageManagerService not found")
+            return false
         }
         val unhooks = try {
             api.hookAllMethods(
@@ -135,19 +172,21 @@ class HookPackageManagerGetInstalledPackages(private val api: XposedApi, private
                 },
             )
         } catch (e: Throwable) {
-            HookErrorStore.w(SOURCE, "Skip PackageManagerService.getArchivedPackageInternal: ${e.message}", e)
+            logWarn("Skip PackageManagerService.getArchivedPackageInternal: ${e.message}", e)
             emptySet<XposedUnhook>()
         }
         if (unhooks.isNotEmpty()) {
             hooked.add("PackageManagerService.getArchivedPackageInternal")
+            return true
         }
+        return false
     }
 
-    private fun hookPmsLegacy(hooked: MutableList<String>) {
+    private fun hookPmsLegacy(hooked: MutableList<String>): Boolean {
         val cls = api.findClassIfExists("com.android.server.pm.PackageManagerService", classLoader)
         if (cls == null) {
-            HookErrorStore.e(SOURCE, "Class com.android.server.pm.PackageManagerService not found")
-            return
+            logError("Class com.android.server.pm.PackageManagerService not found")
+            return false
         }
         val filterHooks = try {
             api.hookAllMethods(
@@ -156,17 +195,14 @@ class HookPackageManagerGetInstalledPackages(private val api: XposedApi, private
                 object : SafeMethodHook(SOURCE) {
                     override fun beforeHook(param: MethodHookParam) {
                         val callingUid = param.args[1] as Int
-                        val callerPackages = getCallerPackages(callingUid) ?: return
-                        val target = param.args[0]!!
-                        val targetPackage = extractPackageName(target) ?: return
-                        if (shouldHidePackage(callingUid, callerPackages, targetPackage)) {
+                        if (shouldFilterApplication(callingUid, param.args[0], param.args.last() as Int)) {
                             param.result = true
                         }
                     }
                 },
             )
         } catch (e: Throwable) {
-            HookErrorStore.w(SOURCE, "Skip PackageManagerService.filterAppAccessLPr: ${e.message}", e)
+            logWarn("Skip PackageManagerService.filterAppAccessLPr: ${e.message}", e)
             emptySet<XposedUnhook>()
         }
         if (filterHooks.isNotEmpty()) {
@@ -221,12 +257,20 @@ class HookPackageManagerGetInstalledPackages(private val api: XposedApi, private
                 },
             )
         } catch (e: Throwable) {
-            HookErrorStore.w(SOURCE, "Skip PackageManagerService.applyPostResolutionFilter: ${e.message}", e)
+            logWarn("Skip PackageManagerService.applyPostResolutionFilter: ${e.message}", e)
             emptySet<XposedUnhook>()
         }
         if (resolutionHooks.isNotEmpty()) {
             hooked.add("PackageManagerService.applyPostResolutionFilter")
         }
+        return filterHooks.isNotEmpty() && resolutionHooks.isNotEmpty()
+    }
+
+    private fun shouldFilterApplication(callingUid: Int, target: Any?, userId: Int): Boolean {
+        val callerPackages = getCallerPackages(callingUid) ?: return false
+        val targetPackage = extractPackageName(target) ?: return false
+        return shouldHidePackage(callingUid, callerPackages, targetPackage) &&
+            !uriPermissions.allows(callingUid, targetPackage, userId)
     }
 
     private fun getCallerPackages(callingUid: Int): List<String>? {

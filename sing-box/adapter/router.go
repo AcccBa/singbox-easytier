@@ -8,7 +8,6 @@ import (
 
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing-tun/gtcpip/header"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/x/list"
@@ -45,6 +44,7 @@ const (
 	PreMatchDrop
 	PreMatchBypass
 	PreMatchHijackDNS
+	PreMatchLocal
 )
 
 type PreMatchResult struct {
@@ -56,21 +56,15 @@ type PreMatchResult struct {
 }
 
 func JudgeFlow(router Router, metadata InboundContext, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	var networkName string
-	switch network {
-	case uint8(header.TCPProtocolNumber):
-		networkName = N.NetworkTCP
-	case uint8(header.UDPProtocolNumber):
-		networkName = N.NetworkUDP
-	case uint8(header.ICMPv4ProtocolNumber), uint8(header.ICMPv6ProtocolNumber):
-		networkName = N.NetworkICMP
-	default:
+	networkName := flowNetworkName(network)
+	if networkName == "" {
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
 	metadata.Network = networkName
 	metadata.Source = M.SocksaddrFromNetIP(source)
 	metadata.Destination = M.SocksaddrFromNetIP(destination)
 	if networkName == N.NetworkICMP {
+		metadata.ICMPEchoID = source.Port()
 		metadata.Source.Port = 0
 		metadata.Destination.Port = 0
 	}
@@ -102,6 +96,8 @@ func JudgeFlow(router Router, metadata InboundContext, network uint8, source net
 		return tun.FlowVerdict{Action: tun.ActionBypass, Port: port, UDPTimeout: result.UDPTimeout, NewTracker: result.NewTracker}
 	case PreMatchHijackDNS:
 		return tun.FlowVerdict{Action: tun.ActionHijackDNS}
+	case PreMatchLocal:
+		return tun.FlowVerdict{Action: tun.ActionAccept}
 	default:
 		return tun.FlowVerdict{Action: tun.ActionAccept}
 	}
@@ -151,7 +147,8 @@ type DNSRuleSetUpdateValidator interface {
 
 // ip_version is not a headless-rule item, so ContainsIPVersionRule is intentionally absent.
 type RuleSetMetadata struct {
-	ContainsProcessRule      bool
+	ContainsProcessOwnerRule bool
+	ContainsProcessPathRule  bool
 	ContainsWIFIRule         bool
 	ContainsIPCIDRRule       bool
 	ContainsDNSQueryTypeRule bool

@@ -240,9 +240,10 @@ func startHTTP3Outbound(t *testing.T, certPem string, disableFallback bool, algo
 					H3CongestionControl:    algorithm,
 					OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{
 						TLS: &option.OutboundTLSOptions{
-							Enabled:         true,
-							ServerName:      "example.org",
-							CertificatePath: certPem,
+							Enabled:          true,
+							ServerName:       "example.org",
+							CertificatePath:  certPem,
+							HandshakeTimeout: badoption.Duration(time.Second),
 						},
 					},
 				},
@@ -288,55 +289,25 @@ func testHTTPOutboundHTTP3Congestion(t *testing.T, clientAlgorithm, serverAlgori
 
 func TestHTTPOutboundHTTP3Fallback(t *testing.T) {
 	_, certPem, keyPem := createSelfSignedCertificate(t, "example.org")
-	startInstance(t, option.Options{
-		Inbounds: []option.Inbound{
-			{
-				Type: C.TypeHTTP,
-				Options: &option.HTTPInboundOptions{
-					ListenOptions: option.ListenOptions{
-						Listen:     common.Ptr(badoption.Addr(netip.IPv4Unspecified())),
-						ListenPort: serverPort,
-					},
-					Version: []int{1, 2},
-					Users:   []auth.User{{Username: "sekai", Password: "password"}},
-					InboundTLSOptionsContainer: option.InboundTLSOptionsContainer{
-						TLS: &option.InboundTLSOptions{
-							Enabled:         true,
-							ServerName:      "example.org",
-							CertificatePath: certPem,
-							KeyPath:         keyPem,
-						},
-					},
-				},
-			},
-		},
-		Outbounds: []option.Outbound{{Type: C.TypeDirect}},
-	})
-	startHTTP3Outbound(t, certPem, false)
+	startTLSHTTPInbound(t, certPem, keyPem, []int{1, 2}, nil)
 	origin := newForwardOrigin(t)
-	client := proxyClient(t, clientPort)
-	request, err := http.NewRequest(http.MethodGet, origin.url("/hello"), nil)
-	require.NoError(t, err)
-	request.Header.Set("User-Agent", "")
-	response, err := client.Do(request)
-	require.NoError(t, err)
-	body, err := io.ReadAll(response.Body)
-	response.Body.Close()
-	require.NoError(t, err)
-	require.Equal(t, "hello", string(body))
-}
-
-func TestHTTPOutboundHTTP3NoFallback(t *testing.T) {
-	_, certPem, _ := createSelfSignedCertificate(t, "example.org")
-	startHTTP3Outbound(t, certPem, true)
-	origin := newForwardOrigin(t)
-	client := proxyClient(t, clientPort)
-	request, err := http.NewRequest(http.MethodGet, origin.url("/hello"), nil)
-	require.NoError(t, err)
-	response, err := client.Do(request)
-	require.NoError(t, err)
-	response.Body.Close()
-	require.Equal(t, http.StatusBadGateway, response.StatusCode)
+	for _, testCase := range []struct {
+		name            string
+		disableFallback bool
+		status          int
+	}{
+		{"enabled", false, http.StatusOK},
+		{"disabled", true, http.StatusBadGateway},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			startHTTP3Outbound(t, certPem, testCase.disableFallback)
+			client := proxyClient(t, clientPort)
+			response, err := client.Get(origin.url("/echo"))
+			require.NoError(t, err)
+			response.Body.Close()
+			require.Equal(t, testCase.status, response.StatusCode)
+		})
+	}
 }
 
 func TestHTTPOutboundHTTP3Cancel(t *testing.T) {

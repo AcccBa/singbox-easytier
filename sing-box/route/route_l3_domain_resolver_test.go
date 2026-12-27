@@ -180,8 +180,8 @@ func TestPreMatchResolvedFlowKeepsNestedGroupInterruptAndQUICCache(t *testing.T)
 			metadata.SniffDestination = originalDestination
 			metadata.Destination = M.ParseSocksaddr("example.com:443")
 			metadata.DestOverride = true
-			// A match-only resolve result must not replace the selected endpoint's resolver.
-			metadata.CacheIPs = []netip.Addr{netip.MustParseAddr("192.0.2.99")}
+			// A route-only resolve result must not replace the selected endpoint's resolver.
+			applyResolvedAddresses(&metadata, []netip.Addr{netip.MustParseAddr("192.0.2.99")}, true)
 
 			result := router.preMatchFlow(context.Background(), &metadata, originalDestination, nil, "")
 			require.Equal(t, adapter.PreMatchFlow, result.Action)
@@ -200,10 +200,10 @@ func TestPreMatchResolvedFlowKeepsNestedGroupInterruptAndQUICCache(t *testing.T)
 			require.Equal(t, 1, handle.closes)
 			require.Equal(t, 1, outer.interrupts.removals)
 			require.Equal(t, 1, inner.interrupts.removals)
-			host, loaded := router.lookupQUICSniff(metadata.Source, originalDestination)
+			host, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, originalDestination)
 			require.True(t, loaded)
 			require.Equal(t, "example.com", host)
-			_, wrongKey := router.lookupQUICSniff(metadata.Source, M.SocksaddrFrom(result.Destination.Addr(), result.Destination.Port()))
+			_, wrongKey := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, M.SocksaddrFrom(result.Destination.Addr(), result.Destination.Port()))
 			require.False(t, wrongKey)
 			outer.interrupts.group.Interrupt(true)
 			inner.interrupts.group.Interrupt(true)
@@ -213,6 +213,81 @@ func TestPreMatchResolvedFlowKeepsNestedGroupInterruptAndQUICCache(t *testing.T)
 			require.Zero(t, router.quicSniffCache.Len())
 		})
 	}
+}
+
+func TestPreMatchRouteOnlyRestoresPriorDialAddressesAndAppliesAddressFilter(t *testing.T) {
+	t.Run("prior_normal_resolve_restored_across_route_only", func(t *testing.T) {
+		leaf := &testResolvingFlowOutbound{
+			testFlowOutbound: &testFlowOutbound{outboundType: "wireguard", tag: "wg"},
+			queryOptions:     adapter.DNSQueryOptions{Strategy: C.DomainStrategyIPv4Only},
+		}
+		dnsRouter := &testL3DNSRouter{addresses: []netip.Addr{netip.MustParseAddr("198.51.100.9")}}
+		router := &Router{
+			outbound: &testL3OutboundManager{defaultOutbound: leaf},
+			dns:      dnsRouter,
+			logger:   log.NewNOPFactory().NewLogger("router"),
+		}
+		packetDest := M.ParseSocksaddr("198.18.0.1:443")
+		metadata := adapter.InboundContext{
+			Network:           N.NetworkUDP,
+			Source:            M.ParseSocksaddr("10.0.0.2:12345"),
+			OriginDestination: packetDest,
+			Destination:       M.ParseSocksaddr("example.com:443"),
+			FakeIP:            true,
+		}
+		applyResolvedAddresses(&metadata, []netip.Addr{netip.MustParseAddr("203.0.113.5")}, false)
+		applyResolvedAddresses(&metadata, []netip.Addr{netip.MustParseAddr("192.0.2.99")}, true)
+
+		result := router.preMatchFlow(context.Background(), &metadata, packetDest, nil, "")
+		require.Equal(t, adapter.PreMatchFlow, result.Action)
+		require.Equal(t, netip.MustParseAddrPort("203.0.113.5:443"), result.Destination)
+		require.Zero(t, dnsRouter.lookupCount)
+	})
+
+	t.Run("flow_outbound_address_filter_rejects_disallowed_family", func(t *testing.T) {
+		leaf := &testFilteringFlowOutbound{
+			testResolvingFlowOutbound: &testResolvingFlowOutbound{
+				testFlowOutbound: &testFlowOutbound{outboundType: "direct", tag: "direct"},
+			},
+			filter: func(_ M.Socksaddr, addrs []netip.Addr) ([]netip.Addr, error) {
+				var v6 []netip.Addr
+				for _, addr := range addrs {
+					if addr.Is6() {
+						v6 = append(v6, addr)
+					}
+				}
+				return v6, nil
+			},
+		}
+		dnsRouter := &testL3DNSRouter{addresses: []netip.Addr{netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("2001:db8::1")}}
+		router := &Router{
+			outbound: &testL3OutboundManager{defaultOutbound: leaf},
+			dns:      dnsRouter,
+			logger:   log.NewNOPFactory().NewLogger("router"),
+		}
+		packetDest := M.ParseSocksaddr("198.18.0.1:0")
+		metadata := adapter.InboundContext{
+			Network:           N.NetworkICMP,
+			Source:            M.ParseSocksaddr("10.0.0.2:0"),
+			OriginDestination: packetDest,
+			Destination:       M.ParseSocksaddr("example.com:0"),
+			FakeIP:            true,
+		}
+		applyResolvedAddresses(&metadata, []netip.Addr{netip.MustParseAddr("192.0.2.99")}, true)
+
+		result := router.preMatchFlow(context.Background(), &metadata, packetDest, nil, "")
+		require.Equal(t, adapter.PreMatchReject, result.Action)
+		require.Equal(t, 1, dnsRouter.lookupCount)
+	})
+}
+
+type testFilteringFlowOutbound struct {
+	*testResolvingFlowOutbound
+	filter func(M.Socksaddr, []netip.Addr) ([]netip.Addr, error)
+}
+
+func (o *testFilteringFlowOutbound) FilterFlowDestinationAddresses(destination M.Socksaddr, addresses []netip.Addr) ([]netip.Addr, error) {
+	return o.filter(destination, addresses)
 }
 
 type testL3DNSRouter struct {

@@ -3,6 +3,7 @@ package urltest
 import (
 	"context"
 	"crypto/tls"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -83,6 +84,15 @@ func (s *HistoryStorage) StoreURLTestHistory(tag string, history *adapter.URLTes
 	s.access.Unlock()
 }
 
+func (s *HistoryStorage) UpdateURLTestHistory(stored map[string]*adapter.URLTestHistory, deleted []string) {
+	s.access.Lock()
+	defer s.access.Unlock()
+	for _, tag := range deleted {
+		delete(s.delayHistory, tag)
+	}
+	maps.Copy(s.delayHistory, stored)
+}
+
 func (s *HistoryStorage) notifyUpdated() {
 	for _, updateHook := range s.updateHooks {
 		updateHook.Emit(struct{}{})
@@ -97,6 +107,13 @@ func (s *HistoryStorage) Close() error {
 }
 
 func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
+	if holder, ok := common.Cast[adapter.OnDemandActivityHolder](detour); ok {
+		release, err := holder.AcquireOnDemandActivity(ctx)
+		if err != nil {
+			return 0, err
+		}
+		defer release()
+	}
 	multiplexOutbound, isMultiplexOutbound := common.Cast[adapter.OutboundWithMultiplex](detour)
 	if isMultiplexOutbound && multiplexOutbound.MultiplexEnabled() {
 		warmContext := adapter.ContextWithKeepSession(ctx)

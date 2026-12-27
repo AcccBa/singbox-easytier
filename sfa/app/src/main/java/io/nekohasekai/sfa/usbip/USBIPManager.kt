@@ -132,7 +132,7 @@ object USBIPManager {
     // and would otherwise block URB dispatch for already-open sessions.
     private fun ensureSession(serverTag: String): ServerSession {
         synchronized(access) { sessions[serverTag]?.let { return it } }
-        val libboxSession = CommandTarget.standaloneClient().provideUSBDevices(handler(serverTag))
+        val libboxSession = checkNotNull(CommandTarget.useStandaloneClient { it.provideUSBDevices(handler(serverTag)) })
         synchronized(access) {
             sessions[serverTag]?.let {
                 closeProviderSession(libboxSession)
@@ -246,7 +246,7 @@ object USBIPManager {
     private fun closeProviderSession(session: USBProviderSession) {
         scope.launch {
             runCatching {
-                session.close()
+                session.use { it.goClose() }
             }
         }
     }

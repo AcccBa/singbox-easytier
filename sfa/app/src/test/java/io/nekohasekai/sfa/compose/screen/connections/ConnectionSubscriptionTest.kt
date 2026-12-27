@@ -1,315 +1,236 @@
 package io.nekohasekai.sfa.compose.screen.connections
 
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceTimeBy
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class ConnectionSubscriptionTest {
-    private class FakeClient(val listener: ConnectionSubscription.Listener<Int>) : ConnectionSubscription.Client {
-        var connected = false
-        var disconnected = false
-        override fun connect() {
-            connected = true
+    private class FakeStore {
+        val events = mutableListOf<Int>()
+        var closed = false
+
+        fun apply(value: Int) {
+            check(!closed) { "Cannot apply event to closed store" }
+            events += value
         }
-        override fun disconnect() {
-            disconnected = true
-            listener.onFailure(ConnectionSubscription.Failure("owner disconnect"))
+
+        fun close() {
+            closed = true
         }
-        fun emit(value: Int) = listener.onEvent(value)
-        fun fail(retryable: Boolean = true) = listener.onFailure(ConnectionSubscription.Failure("stream failed", retryable))
     }
 
     @Test
-    fun retriesFailedConnectAndStreamWithCappedBackoff() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val subscription = ConnectionSubscription<Int>(
-            createClient = { _, listener -> FakeClient(listener).also(clients::add) },
-            nowMillis = { testScheduler.currentTime },
-        )
-        val job = launch { subscription.collect(createConsumer = { {} }, onFailure = {}) }
-        runCurrent()
-        for (wait in listOf(1_000L, 2_000L, 4_000L, 8_000L, 16_000L, 30_000L, 30_000L)) {
-            val count = clients.size
-            clients.last().fail()
-            runCurrent()
-            assertTrue(clients.last().disconnected)
-            advanceTimeBy(wait - 1)
-            runCurrent()
-            assertEquals(count, clients.size)
-            advanceTimeBy(1)
-            runCurrent()
-            assertEquals(count + 1, clients.size)
-        }
-        job.cancelAndJoin()
-        assertTrue(clients.last().disconnected)
-    }
-
-    @Test
-    fun remoteTransportFailureStopsSubscriptionWithoutRetrying() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val failures = mutableListOf<ConnectionSubscription.Failure>()
-        val subscription = ConnectionSubscription<Int>({ _, listener -> FakeClient(listener).also(clients::add) })
-        val job = launch { subscription.collect(createConsumer = { {} }, onFailure = failures::add) }
-        runCurrent()
-        val message = "rpc error: code = Unavailable desc = connection reset"
-        clients.single().listener.onFailure(
-            ConnectionSubscription.Failure(message, retryable = isRetryableConnectionError(message, isRemote = true)),
-        )
-        runCurrent()
-        advanceTimeBy(120_000)
-        runCurrent()
-        assertTrue(job.isCompleted)
-        assertEquals(1, clients.size)
-        assertTrue(clients.single().disconnected)
-        assertFalse(failures.single().retryable)
-    }
-
-    @Test
-    fun cancellationDuringBackoffNeverReconnects() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val subscription = ConnectionSubscription<Int>({ _, listener -> FakeClient(listener).also(clients::add) })
-        val job = launch { subscription.collect(createConsumer = { {} }, onFailure = {}) }
-        runCurrent()
-        clients.single().fail()
-        runCurrent()
-        job.cancelAndJoin()
-        advanceTimeBy(120_000)
-        runCurrent()
-        assertEquals(1, clients.size)
-    }
-
-    @Test
-    fun terminalFailureStopsAndPreservesFirstError() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val failures = mutableListOf<ConnectionSubscription.Failure>()
-        val subscription = ConnectionSubscription<Int>({ _, listener -> FakeClient(listener).also(clients::add) })
-        val job = launch { subscription.collect(createConsumer = { {} }, onFailure = failures::add) }
-        runCurrent()
-        clients.single().fail(retryable = false)
-        clients.single().fail()
-        runCurrent()
-        advanceTimeBy(120_000)
-        runCurrent()
-        assertTrue(job.isCompleted)
-        assertEquals(1, clients.size)
-        assertFalse(failures.single().retryable)
-        assertTrue(clients.single().disconnected)
-    }
-
-    @Test
-    fun oldCallbacksCannotClearOrPopulateNewSession() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val displayed = mutableListOf<Int>()
-        val sessions = mutableListOf<MutableList<Int>>()
-        val subscription = ConnectionSubscription<Int>(
-            createClient = { _, listener -> FakeClient(listener).also(clients::add) },
-            nowMillis = { testScheduler.currentTime },
-        )
-        val job = launch {
-            subscription.collect(
-                createConsumer = {
-                    val store = mutableListOf<Int>().also(sessions::add)
-                    val consume: suspend (List<Int>) -> Unit = { events ->
-                        store.addAll(events)
-                        displayed.clear()
-                        displayed.addAll(store)
-                    }
-                    consume
-                },
-                onFailure = { displayed.clear() },
-            )
-        }
-        runCurrent()
-        val old = clients.single()
-        old.emit(1)
-        runCurrent()
-        old.fail()
-        runCurrent()
-        advanceTimeBy(1_000)
-        runCurrent()
-        clients.last().emit(2)
-        runCurrent()
-        old.emit(99)
-        old.fail()
-        runCurrent()
-        assertEquals(listOf(2), displayed)
-        assertEquals(listOf(listOf(1), listOf(2)), sessions)
-        job.cancelAndJoin()
-    }
-
-    @Test
-    fun targetChangeCancelsInFlightSnapshotAndDiscardsQueuedEvents() = runTest {
-        val target = MutableStateFlow(1)
-        val clients = mutableListOf<FakeClient>()
-        val displayed = mutableListOf<Int>()
-        val processing = CompletableDeferred<Unit>()
-        val job = launch {
-            target.collectLatest { id ->
-                if (id == 0) return@collectLatest
-                ConnectionSubscription<Int>({ _, listener -> FakeClient(listener).also(clients::add) }).collect(
-                    createConsumer = {
-                        val consume: suspend (List<Int>) -> Unit = { events ->
-                            if (id == 1) {
-                                processing.complete(Unit)
-                                delay(10_000)
-                            }
-                            displayed.addAll(events)
-                        }
-                        consume
-                    },
-                    onFailure = {},
-                )
-            }
-        }
-        runCurrent()
-        clients.single().emit(1)
-        runCurrent()
-        assertTrue(processing.isCompleted)
-        clients.single().emit(99)
-        target.value = 2
-        runCurrent()
-        assertTrue(clients.first().disconnected)
-        clients.last().emit(2)
-        runCurrent()
-        advanceTimeBy(10_000)
-        runCurrent()
-        assertEquals(listOf(2), displayed)
-        target.value = 0
-        runCurrent()
-        clients.last().emit(100)
-        clients.last().fail()
-        advanceTimeBy(120_000)
-        runCurrent()
-        assertEquals(2, clients.size)
-        assertTrue(clients.last().disconnected)
-        assertEquals(listOf(2), displayed)
-        job.cancelAndJoin()
-    }
-
-    @Test
-    fun overflowRestartsWithFreshConsumerInsteadOfDroppingDeltas() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val snapshots = mutableListOf<List<Int>>()
-        var consumerCount = 0
-        val subscription = ConnectionSubscription<Int>({ _, listener -> FakeClient(listener).also(clients::add) })
-        val job = launch {
-            subscription.collect(
-                createConsumer = {
-                    consumerCount++
-                    val consume: suspend (List<Int>) -> Unit = { snapshots.add(it) }
-                    consume
-                },
-                onFailure = {},
-            )
-        }
-        runCurrent()
-        repeat(100) { clients.single().emit(it) }
-        runCurrent()
-        assertTrue(snapshots.isEmpty())
-        assertTrue(clients.single().disconnected)
-        advanceTimeBy(1_000)
-        runCurrent()
-        assertEquals(2, consumerCount)
-        clients.last().emit(500)
-        runCurrent()
-        assertEquals(listOf(listOf(500)), snapshots)
-        job.cancelAndJoin()
-    }
-
-    @Test
-    fun normalBurstsRetainEventOrder() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val displayed = mutableListOf<Int>()
-        val subscription = ConnectionSubscription<Int>({ _, listener -> FakeClient(listener).also(clients::add) })
-        val job = launch {
-            subscription.collect(
-                createConsumer = { { displayed.addAll(it) } },
-                onFailure = { throw AssertionError(it) },
-            )
-        }
-        runCurrent()
-        repeat(32) { clients.single().emit(it) }
-        runCurrent()
-        assertEquals((0 until 32).toList(), displayed)
-        job.cancelAndJoin()
-    }
-
-    @Test
-    fun stableDataStreamResetsRetryDelay() = runTest {
-        val clients = mutableListOf<FakeClient>()
-        val subscription = ConnectionSubscription<Int>(
-            createClient = { _, listener -> FakeClient(listener).also(clients::add) },
-            nowMillis = { testScheduler.currentTime },
-        )
-        val job = launch { subscription.collect(createConsumer = { {} }, onFailure = {}) }
-        runCurrent()
-        clients.last().fail()
-        runCurrent()
-        advanceTimeBy(1_000)
-        runCurrent()
-        clients.last().emit(1)
-        runCurrent()
-        advanceTimeBy(30_000)
-        clients.last().fail()
-        runCurrent()
-        advanceTimeBy(1_000)
-        runCurrent()
-        assertEquals(3, clients.size)
-        job.cancelAndJoin()
-    }
-
-    @Test
-    fun emptyInitialSnapshotEndsLoadingButConnectAloneDoesNot() = runTest {
-        lateinit var listener: ConnectionSubscription.Listener<List<Int>>
-        var loading = true
-        var snapshot: List<Int>? = null
-        val subscription = ConnectionSubscription<List<Int>>({ _, callbacks ->
-            listener = callbacks
-            object : ConnectionSubscription.Client {
-                override fun connect() = Unit
-                override fun disconnect() = Unit
-            }
-        })
-        val job = launch {
-            subscription.collect(
-                createConsumer = {
-                    val consume: suspend (List<List<Int>>) -> Unit = { batches ->
-                        snapshot = batches.last()
-                        loading = false
-                    }
-                    consume
-                },
-                onFailure = { throw AssertionError(it) },
-            )
-        }
-        runCurrent()
-        assertTrue(loading)
-        listener.onEvent(emptyList())
-        runCurrent()
-        assertFalse(loading)
-        assertEquals(emptyList<Int>(), snapshot)
-        job.cancelAndJoin()
-    }
-
-    @Test
-    fun grpcTerminalErrorsDoNotRetryButTransportFailuresDo() {
+    fun retryableErrorsExcludeRemoteAndTerminalGrpcCodes() {
+        assertTrue(isRetryableConnectionError("EOF", isRemote = false))
+        assertTrue(isRetryableConnectionError("rpc error: code = Unavailable desc = closed", isRemote = false))
+        assertFalse(isRetryableConnectionError("EOF", isRemote = true))
         for (code in listOf("Unauthenticated", "PermissionDenied", "InvalidArgument", "Unimplemented")) {
-            assertFalse(isRetryableConnectionError("connections stream recv: rpc error: code = $code desc = failed"))
+            assertFalse(
+                "code=$code must not be retried",
+                isRetryableConnectionError("rpc error: code = $code desc = denied", isRemote = false),
+            )
         }
-        assertTrue(isRetryableConnectionError("rpc error: code = Unavailable desc = connection reset"))
-        assertTrue(isRetryableConnectionError("connections stream recv: EOF"))
-        assertTrue(isRetryableConnectionError("probe command server: deadline exceeded"))
+    }
+
+    @Test
+    fun backoffDoublesToCapAndResetsAfterHealthyStreamWindow() {
+        var now = 0L
+        val backoff = ConnectionRetryBackoff(nowMillis = { now })
+
+        assertEquals(1_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(2_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(4_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(8_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(16_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(30_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(30_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+
+        // Short-lived event before healthy window does not reset backoff.
+        backoff.onEventReceived()
+        now += 10_000L
+        assertEquals(30_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+
+        // Sustained healthy stream (>= 30s after first event) resets backoff to 1s.
+        backoff.onEventReceived()
+        now += 30_000L
+        assertEquals(1_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+        assertEquals(2_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+
+        // Explicit reset restores initial delay.
+        backoff.reset()
+        assertEquals(1_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+    }
+
+    @Test
+    fun terminalAndRemoteErrorsReturnNullDelay() {
+        val backoff = ConnectionRetryBackoff()
+        assertNull(backoff.nextRetryDelayMillis("EOF", isRemote = true))
+        assertNull(backoff.nextRetryDelayMillis("rpc error: code = Unauthenticated desc = bad secret", isRemote = false))
+    }
+
+    @Test
+    fun oldCallbacksCannotClearOrPopulateNewSession() {
+        val stores = mutableListOf<FakeStore>()
+        val manager = ConnectionSessionManager<FakeStore> { it.close() }
+        val backoff = ConnectionRetryBackoff()
+
+        val (sessionA, _) = manager.beginSession(isRemote = false, retryBackoff = backoff)
+        assertNotNull(manager.applyEvent(sessionA, { FakeStore().also(stores::add) }, { it.apply(1) }, backoff))
+        assertEquals(1, stores.size)
+        assertFalse(stores[0].closed)
+
+        val (sessionB, _) = manager.beginSession(isRemote = false, retryBackoff = backoff)
+        assertTrue(stores[0].closed)
+        assertNotNull(manager.applyEvent(sessionB, { FakeStore().also(stores::add) }, { it.apply(2) }, backoff))
+        assertEquals(2, stores.size)
+        val storeB = stores[1]
+
+        // Delayed callbacks from session A must never mutate, close, or schedule retries for session B.
+        assertNull(manager.applyEvent(sessionA, { FakeStore().also(stores::add) }, { it.apply(99) }, backoff))
+        assertNull(manager.onSessionDisconnected(sessionA))
+        assertNull(manager.onSessionError(sessionA, "EOF", backoff))
+
+        assertFalse(storeB.closed)
+        assertEquals(listOf(2), manager.withActiveStore { it.events.toList() })
+        // Backoff was untouched by the ignored stale error from session A.
+        assertEquals(1_000L, backoff.nextRetryDelayMillis("EOF", isRemote = false))
+    }
+
+    @Test
+    fun targetChangeCancelsInFlightSnapshotAndDiscardsQueuedEvents() {
+        val stores = mutableListOf<FakeStore>()
+        val manager = ConnectionSessionManager<FakeStore> { it.close() }
+        val backoff = ConnectionRetryBackoff()
+
+        // Local session A starts and receives an initial event.
+        val (localSession, _) = manager.beginSession(isRemote = false, retryBackoff = backoff)
+        assertNotNull(manager.applyEvent(localSession, { FakeStore().also(stores::add) }, { it.apply(10) }, backoff))
+
+        // User switches to a remote target before local session A's disconnect/error arrives.
+        val (remoteSession, revAfterSwitch) = manager.beginSession(isRemote = true, retryBackoff = backoff)
+        assertTrue(stores[0].closed)
+        assertNull(manager.withActiveStore { it.events.toList() })
+
+        // Remote session B delivers its initial snapshot.
+        val revSnapshot = manager.applyEvent(remoteSession, { FakeStore().also(stores::add) }, { it.apply(20) }, backoff)
+        assertNotNull(revSnapshot)
+        assertTrue(revSnapshot!! > revAfterSwitch)
+
+        // Late queued events and errors from local session A are discarded and cannot trigger a retry.
+        assertNull(manager.applyEvent(localSession, { FakeStore().also(stores::add) }, { it.apply(11) }, backoff))
+        assertNull(manager.onSessionDisconnected(localSession))
+        assertNull(manager.onSessionError(localSession, "EOF", backoff))
+
+        assertFalse(stores[1].closed)
+        assertEquals(listOf(20), manager.withActiveStore { it.events.toList() })
+
+        // A real remote error on session B clears store B, invalidates the session, and returns null retry delay.
+        val remoteOutcome = manager.onSessionError(remoteSession, "EOF", backoff)
+        assertNotNull(remoteOutcome)
+        assertNull(remoteOutcome!!.retryDelayMillis)
+        assertTrue(remoteOutcome.isRemote)
+        assertFalse(manager.isCurrent(remoteSession))
+        assertTrue(stores[1].closed)
+        assertNull(manager.withActiveStore { it.events.toList() })
+    }
+
+    @Test
+    fun retryAttemptIsolatesPreviousFailedAttemptCallbacks() {
+        val stores = mutableListOf<FakeStore>()
+        val manager = ConnectionSessionManager<FakeStore> { it.close() }
+        val backoff = ConnectionRetryBackoff()
+
+        val (attempt1, _) = manager.beginSession(isRemote = false, retryBackoff = backoff)
+        assertNotNull(manager.applyEvent(attempt1, { FakeStore().also(stores::add) }, { it.apply(1) }, backoff))
+        val outcome1 = manager.onSessionError(attempt1, "EOF", backoff)
+        assertEquals(1_000L, outcome1?.retryDelayMillis)
+        assertTrue(stores[0].closed)
+
+        val (attempt2, _) = manager.beginSession(isRemote = false)
+        assertNotNull(manager.applyEvent(attempt2, { FakeStore().also(stores::add) }, { it.apply(2) }, backoff))
+
+        // Stale disconnect/event from attempt 1 cannot disturb attempt 2.
+        assertNull(manager.onSessionDisconnected(attempt1))
+        assertNull(manager.applyEvent(attempt1, { FakeStore().also(stores::add) }, { it.apply(3) }, backoff))
+        assertFalse(stores[1].closed)
+        assertEquals(listOf(2), manager.withActiveStore { it.events.toList() })
+    }
+
+    @Test
+    fun delayedStoreCloseCannotRegressPublishedRevision() {
+        val storeACloseEntered = CountDownLatch(1)
+        val allowStoreAClose = CountDownLatch(1)
+        val stores = mutableListOf<FakeStore>()
+        lateinit var storeA: FakeStore
+
+        val manager = ConnectionSessionManager<FakeStore> { store ->
+            if (store === storeA) {
+                storeACloseEntered.countDown()
+                assertTrue(allowStoreAClose.await(5, TimeUnit.SECONDS))
+            }
+            store.close()
+        }
+
+        val (sessionA, _) = manager.beginSession(isRemote = false)
+        assertNotNull(
+            manager.applyEvent(
+                sessionA,
+                {
+                    FakeStore().also {
+                        storeA = it
+                        stores += it
+                    }
+                },
+                { it.apply(1) },
+            ),
+        )
+
+        val disconnectThread = Thread {
+            manager.onSessionDisconnected(sessionA)
+        }
+        disconnectThread.start()
+        assertTrue(storeACloseEntered.await(5, TimeUnit.SECONDS))
+
+        val (sessionB, _) = manager.beginSession(isRemote = false)
+        val revB = manager.applyEvent(sessionB, { FakeStore().also(stores::add) }, { it.apply(2) })!!
+        assertEquals(revB, manager.currentRevision())
+        assertEquals(revB, manager.revisionUpdates.value)
+
+        allowStoreAClose.countDown()
+        disconnectThread.join(5_000L)
+        assertFalse(disconnectThread.isAlive)
+
+        // Published revision must never regress below B's snapshot revision.
+        assertEquals(revB, manager.currentRevision())
+        assertEquals(revB, manager.revisionUpdates.value)
+        assertFalse(stores[1].closed)
+        assertEquals(listOf(2), manager.withActiveStore { it.events.toList() })
+    }
+
+    @Test
+    fun terminalLocalErrorInvalidatesSessionAndReportsNonRemote() {
+        val stores = mutableListOf<FakeStore>()
+        val manager = ConnectionSessionManager<FakeStore> { it.close() }
+        val backoff = ConnectionRetryBackoff()
+
+        val (session, _) = manager.beginSession(isRemote = false, retryBackoff = backoff)
+        assertNotNull(manager.applyEvent(session, { FakeStore().also(stores::add) }, { it.apply(7) }, backoff))
+
+        val outcome = manager.onSessionError(
+            session,
+            "rpc error: code = Unauthenticated desc = bad secret",
+            backoff,
+        )
+        assertNotNull(outcome)
+        assertNull(outcome!!.retryDelayMillis)
+        assertFalse(outcome.isRemote)
+        assertFalse(manager.isCurrent(session))
+        assertTrue(stores[0].closed)
+        assertNull(manager.onSessionDisconnected(session))
     }
 }

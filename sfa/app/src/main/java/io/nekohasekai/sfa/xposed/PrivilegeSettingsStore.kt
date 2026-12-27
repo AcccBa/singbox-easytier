@@ -1,12 +1,17 @@
 package io.nekohasekai.sfa.xposed
 
 import java.io.File
-import java.lang.reflect.Method
+import java.io.FileOutputStream
+import java.io.IOException
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 
 object PrivilegeSettingsStore {
-    private const val SETTINGS_DIR = "/data/system/sing-box"
+    private const val SETTINGS_DIR = "/data/system/sing-box-reF1nd"
+
+    // Shared with upstream SFA by modules older than HookModuleVersion 4. It is imported
+    // into SETTINGS_DIR once and left in place for the upstream module.
+    private const val LEGACY_SETTINGS_DIR = "/data/system/sing-box"
     private const val SETTINGS_FILE = "privilege_settings.conf"
     private const val SETTINGS_VERSION = "1"
 
@@ -14,10 +19,9 @@ object PrivilegeSettingsStore {
     private var state = State()
     private val uidCache = ConcurrentHashMap<Int, Boolean>()
 
-    private val appGlobalsClass by lazy { Class.forName("android.app.AppGlobals") }
-    private val getPackageManagerMethod by lazy { appGlobalsClass.getMethod("getPackageManager") }
-    private var getPackagesForUidMethod: Method? = null
-
+    // Binder threads may call this concurrently; keep the saved file in step with the
+    // in-memory state and never share the temp file between writers.
+    @Synchronized
     fun update(enabled: Boolean, packages: Set<String>, interfaceRenameEnabled: Boolean, interfacePrefix: String) {
         val newState = State(
             enabled = enabled,
@@ -29,9 +33,12 @@ object PrivilegeSettingsStore {
         writeSettingsFile(newState)
     }
 
+    @Synchronized
     fun loadFromDisk() {
-        val file = File(SETTINGS_DIR, SETTINGS_FILE)
-        if (!file.isFile) return
+        val legacyFile = File(LEGACY_SETTINGS_DIR, SETTINGS_FILE)
+        val file = File(SETTINGS_DIR, SETTINGS_FILE).takeIf { it.isFile }
+            ?: legacyFile.takeIf { it.isFile }
+            ?: return
         try {
             val properties = Properties()
             file.bufferedReader().use(properties::load)
@@ -50,7 +57,10 @@ object PrivilegeSettingsStore {
                     properties.getProperty("prefix") ?: throw IllegalArgumentException("missing prefix"),
                 ),
             )
-            applyState(newState, "restored")
+            applyState(newState, "restored from ${file.path}")
+            if (file == legacyFile) {
+                writeSettingsFile(newState)
+            }
         } catch (e: Throwable) {
             HookErrorStore.e("PrivilegeSettingsStore", "Failed to load privilege settings file", e)
         }
@@ -67,7 +77,7 @@ object PrivilegeSettingsStore {
         if (cached != null) {
             return cached
         }
-        val selected = getPackagesForUid(uid).any { state.packageSet.contains(it) }
+        val selected = VpnAppStore.getPackagesForUid(uid).any { state.packageSet.contains(it) }
         uidCache[uid] = selected
         return selected
     }
@@ -136,9 +146,22 @@ object PrivilegeSettingsStore {
                 append(packagesLine)
                 append('\n')
             }
-            file.writeText(content)
-            file.setReadable(true, true)
-            file.setWritable(true, true)
+            // Replace the file atomically: a truncated file would be preferred over the
+            // legacy one on the next boot and fail to parse.
+            val tempFile = File(dir, "$SETTINGS_FILE.tmp")
+            try {
+                FileOutputStream(tempFile).use { output ->
+                    output.write(content.toByteArray())
+                    output.fd.sync()
+                }
+                tempFile.setReadable(true, true)
+                tempFile.setWritable(true, true)
+                if (!tempFile.renameTo(file)) {
+                    throw IOException("Failed to rename ${tempFile.path} to ${file.path}")
+                }
+            } finally {
+                tempFile.delete()
+            }
         } catch (e: Throwable) {
             HookErrorStore.e("PrivilegeSettingsStore", "Failed to write privilege settings file", e)
         }
@@ -150,31 +173,4 @@ object PrivilegeSettingsStore {
         val interfaceRenameEnabled: Boolean = false,
         val interfacePrefix: String = "en",
     )
-
-    private fun getPackagesForUid(uid: Int): List<String> {
-        val pm = getPackageManager() ?: return emptyList()
-        return try {
-            val method = getPackagesForUidMethod ?: run {
-                pm.javaClass.getMethod("getPackagesForUid", Int::class.javaPrimitiveType).also {
-                    getPackagesForUidMethod = it
-                }
-            }
-            val result = method.invoke(pm, uid)
-            when (result) {
-                is Array<*> -> result.filterIsInstance<String>()
-                is List<*> -> result.filterIsInstance<String>()
-                else -> emptyList()
-            }
-        } catch (e: Throwable) {
-            HookErrorStore.e("PrivilegeSettingsStore", "getPackagesForUid failed for uid=$uid", e)
-            emptyList()
-        }
-    }
-
-    private fun getPackageManager(): Any? = try {
-        getPackageManagerMethod.invoke(null)
-    } catch (e: Throwable) {
-        HookErrorStore.e("PrivilegeSettingsStore", "getPackageManager failed", e)
-        null
-    }
 }

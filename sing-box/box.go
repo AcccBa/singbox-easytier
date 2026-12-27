@@ -3,6 +3,9 @@ package box
 import (
 	"context"
 	"io"
+	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -15,6 +18,7 @@ import (
 	"github.com/sagernet/sing-box/common/certificate"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/httpclient"
+	"github.com/sagernet/sing-box/common/leakcheck"
 	"github.com/sagernet/sing-box/common/netns"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	"github.com/sagernet/sing-box/common/tls"
@@ -63,6 +67,10 @@ type Box struct {
 	ntpService          *ntp.Service
 	scope               *adapter.Scope
 	reloadChan          chan struct{}
+	preStartAccess      sync.Mutex
+	preStarted          bool
+	preStartErr         error
+	closed              atomic.Bool
 }
 
 type Options struct {
@@ -117,7 +125,7 @@ func Context(
 	return ctx
 }
 
-func New(options Options) (*Box, error) {
+func New(options Options) (instance *Box, err error) {
 	createdAt := time.Now()
 	reloadChan := make(chan struct{}, 1)
 	ctx := options.Context
@@ -159,7 +167,7 @@ func New(options Options) (*Box, error) {
 	ctx = pause.WithDefaultManager(ctx)
 	experimentalOptions := common.PtrValueOrDefault(options.Experimental)
 	debugOptions := common.PtrValueOrDefault(experimentalOptions.Debug)
-	err := checkDebugOptions(debugOptions)
+	err = checkDebugOptions(debugOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -231,6 +239,7 @@ func New(options Options) (*Box, error) {
 	certificateProviderManager := boxCertificate.NewManager(certificateProviderRegistry)
 	providerManager := provider.NewManager(ctx, logFactory.NewLogger("provider"), providerRegistry)
 	service.MustRegister[adapter.EndpointManager](ctx, endpointManager)
+	service.MustRegister[*endpoint.StartupGraph](ctx, endpoint.NewStartupGraph())
 	service.MustRegister[adapter.InboundManager](ctx, inboundManager)
 	service.MustRegister[adapter.OutboundManager](ctx, outboundManager)
 	service.MustRegister[adapter.ProviderManager](ctx, providerManager)
@@ -243,23 +252,40 @@ func New(options Options) (*Box, error) {
 	}
 	service.MustRegister[adapter.DNSRouter](ctx, dnsRouter)
 	service.MustRegister[adapter.DNSRuleSetUpdateValidator](ctx, dnsRouter)
-	connectionManager := route.NewConnectionManager(logFactory.NewLogger("connection"))
+	connectionManager := route.NewConnectionManager(ctx, logFactory.NewLogger("connection"))
 	service.MustRegister[adapter.ConnectionManager](ctx, connectionManager)
 	networkManager, err := route.NewNetworkManager(ctx, logFactory.NewLogger("network"), routeOptions, dnsOptions)
 	if err != nil {
 		return nil, E.Cause(err, "initialize network manager")
 	}
-	scope := adapter.NewScope(ctx, logFactory.Logger())
-	constructed := false
-	defer func() {
-		if !constructed {
-			_ = scope.Close()
-		}
-	}()
-	if err = dialer.PrepareEBPFSelfBypass(networkManager, options.Inbounds, scope); err != nil {
+	if err = dialer.PrepareEBPFSelfBypass(networkManager, options.Inbounds); err != nil {
 		return nil, E.Cause(err, "prepare eBPF self-bypass")
 	}
+	selfBypassOwnerTransferred := false
+	defer func() {
+		if selfBypassOwnerTransferred {
+			return
+		}
+		if closeErr := dialer.CloseUnclaimedEBPFSelfBypass(networkManager); closeErr != nil {
+			err = E.Errors(err, E.Cause(closeErr, "rollback eBPF self-bypass"))
+		}
+	}()
 	service.MustRegister[adapter.NetworkManager](ctx, networkManager)
+	for _, detour := range []option.OutboundReference{
+		common.PtrValueOrDefault(routeOptions.GeoIP).DownloadDetour,
+		common.PtrValueOrDefault(routeOptions.Geosite).DownloadDetour,
+	} {
+		err = outboundManager.BindReference(detour, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, client := range options.HTTPClients {
+		err = outboundManager.BindReference(client.Detour, nil)
+		if err != nil {
+			return nil, E.Cause(err, "http_client[", client.Tag, "]")
+		}
+	}
 	// Must register after ConnectionManager: the Apple HTTP engine's proxy bridge reads it from the context when Manager.Start resolves the default client.
 	httpClientManager := httpclient.NewManager(ctx, logFactory.NewLogger("httpclient"), options.HTTPClients, routeOptions.DefaultHTTPClient)
 	service.MustRegister[adapter.HTTPClientManager](ctx, httpClientManager)
@@ -285,6 +311,7 @@ func New(options Options) (*Box, error) {
 		internalServices = append(internalServices, clashMode)
 	}
 	referenceManager := route.NewReferenceManager(ctx, logFactory.NewLogger("reference"), options.Options)
+	service.MustRegister[adapter.DomainResolverReferenceTracker](ctx, referenceManager)
 	internalServices = append(internalServices, referenceManager)
 	ntpOptions := common.PtrValueOrDefault(options.NTP)
 	var timeService *tls.TimeServiceWrapper
@@ -310,9 +337,23 @@ func New(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize DNS server[", i, "]")
 		}
 	}
-	err = dnsRouter.Initialize(dnsOptions.Rules)
-	if err != nil {
-		return nil, E.Cause(err, "initialize dns router")
+	for i, certificateProviderOptions := range options.CertificateProviders {
+		var tag string
+		if certificateProviderOptions.Tag != "" {
+			tag = certificateProviderOptions.Tag
+		} else {
+			tag = F.ToString(i)
+		}
+		err = certificateProviderManager.Create(
+			ctx,
+			logFactory.NewLogger(F.ToString("certificate-provider/", certificateProviderOptions.Type, "[", tag, "]")),
+			tag,
+			certificateProviderOptions.Type,
+			certificateProviderOptions.Options,
+		)
+		if err != nil {
+			return nil, E.Cause(err, "initialize certificate provider[", i, "]")
+		}
 	}
 	for i, endpointOptions := range options.Endpoints {
 		var tag string
@@ -359,10 +400,17 @@ func New(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize inbound[", i, "]")
 		}
 	}
-	options.Outbounds = append(options.Outbounds, option.Outbound{
-		Tag:  "Compatible",
-		Type: C.TypeDirect,
-	})
+	compatibleOutbound, err := direct.NewOutbound(
+		ctx,
+		router,
+		logFactory.NewLogger("outbound/direct[Compatible]"),
+		"Compatible",
+		option.DirectOutboundOptions{},
+	)
+	if err != nil {
+		return nil, E.Cause(err, "initialize fallback outbound Compatible")
+	}
+	outboundManager.RegisterCompatible(compatibleOutbound)
 	for i, serviceOptions := range options.Services {
 		var tag string
 		if serviceOptions.Tag != "" {
@@ -426,42 +474,6 @@ func New(options Options) (*Box, error) {
 			return nil, E.Cause(err, "initialize provider[", i, "]")
 		}
 	}
-	for i, certificateProviderOptions := range options.CertificateProviders {
-		var tag string
-		if certificateProviderOptions.Tag != "" {
-			tag = certificateProviderOptions.Tag
-		} else {
-			tag = F.ToString(i)
-		}
-		err = certificateProviderManager.Create(
-			ctx,
-			logFactory.NewLogger(F.ToString("certificate-provider/", certificateProviderOptions.Type, "[", tag, "]")),
-			tag,
-			certificateProviderOptions.Type,
-			certificateProviderOptions.Options,
-		)
-		if err != nil {
-			return nil, E.Cause(err, "initialize certificate provider[", i, "]")
-		}
-	}
-	outboundManager.Initialize(func() (adapter.Outbound, error) {
-		return direct.NewOutbound(
-			ctx,
-			router,
-			logFactory.NewLogger("outbound/direct"),
-			"direct",
-			option.DirectOutboundOptions{},
-		)
-	})
-	dnsTransportManager.Initialize(func() (adapter.DNSTransport, error) {
-		return dnsTransportRegistry.CreateDNSTransport(
-			ctx,
-			logFactory.NewLogger("dns/local"),
-			"local",
-			C.DNSTypeLocal,
-			&option.LocalDNSServerOptions{},
-		)
-	})
 	httpClientManager.Initialize(func() (*httpclient.ManagedTransport, error) {
 		deprecated.Report(ctx, deprecated.OptionImplicitDefaultHTTPClient)
 		var httpClientOptions option.HTTPClientOptions
@@ -532,7 +544,39 @@ func New(options Options) (*Box, error) {
 		})
 		timeService.TimeService = ntpService
 	}
-	instance := &Box{
+	err = outboundManager.Initialize(func() (adapter.Outbound, error) {
+		return direct.NewOutbound(
+			ctx,
+			router,
+			logFactory.NewLogger("outbound/direct"),
+			"direct",
+			option.DirectOutboundOptions{},
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	err = dnsTransportManager.Initialize(func() (adapter.DNSTransport, error) {
+		return dnsTransportRegistry.CreateDNSTransport(
+			ctx,
+			logFactory.NewLogger("dns/local"),
+			"local",
+			C.DNSTypeLocal,
+			&option.LocalDNSServerOptions{ImplicitDefault: true},
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	err = dnsRouter.Initialize(dnsOptions.Rules)
+	if err != nil {
+		return nil, E.Cause(err, "initialize dns router")
+	}
+	err = router.ValidateRuleActions()
+	if err != nil {
+		return nil, E.Cause(err, "initialize router")
+	}
+	instance = &Box{
 		network:             networkManager,
 		endpoint:            endpointManager,
 		inbound:             inboundManager,
@@ -553,10 +597,19 @@ func New(options Options) (*Box, error) {
 		internalService:     internalServices,
 		reloadChan:          reloadChan,
 		ntpService:          ntpService,
-		scope:               scope,
+		scope:               adapter.NewScope(ctx, logFactory.Logger()),
 	}
 	service.MustRegister[adapter.BoxCloser](ctx, instance)
-	constructed = true
+	// Registered first so that it runs last on Close, after the inbounds:
+	// release a prepared eBPF self-bypass that no inbound claimed and retry
+	// resources retained by failed eBPF closes before this box disappears.
+	instance.scope.Add(func() error {
+		return E.Errors(
+			dialer.CloseUnclaimedEBPFSelfBypass(networkManager),
+			retryRetainedEBPFResourcesOnClose(),
+		)
+	})
+	selfBypassOwnerTransferred = true
 	return instance, nil
 }
 
@@ -606,6 +659,27 @@ func (s *Box) startInternalServices(stage adapter.StartStage) error {
 }
 
 func (s *Box) preStart() error {
+	s.preStartAccess.Lock()
+	defer s.preStartAccess.Unlock()
+	if s.closed.Load() {
+		return os.ErrClosed
+	}
+	if s.preStarted {
+		return s.preStartErr
+	}
+	err := s.runPreStart()
+	s.preStarted = true
+	s.preStartErr = err
+	return err
+}
+
+func (s *Box) runPreStart() error {
+	// This applies to every box, including a replacement configuration without
+	// an eBPF inbound. Do not start new network resources while stale hooks or
+	// routes from a previous box remain.
+	if err := retryRetainedEBPFResources(); err != nil {
+		return err
+	}
 	monitor := taskmonitor.New(s.logger, C.StartTimeout)
 	monitor.Start("start logger")
 	err := s.logFactory.Start()
@@ -615,7 +689,7 @@ func (s *Box) preStart() error {
 	}
 	s.scope.Add(s.logFactory.Close)
 	applyDebugOptions(s.debugOptions)
-	debugHTTPServer, err := startDebugHTTPServer(s.debugOptions)
+	debugHTTPServer, err := startDebugHTTPServer(s.logger, s.debugOptions)
 	if err != nil {
 		return err
 	}
@@ -650,6 +724,15 @@ func (s *Box) preStart() error {
 		boxComponent{"connection", s.connection},
 		boxComponent{s.httpClientService.Name(), s.httpClientService},
 		boxComponent{"provider", s.provider},
+	)
+	if err != nil {
+		return err
+	}
+	err = s.router.ValidateDeferredRuleActions()
+	if err != nil {
+		return E.Cause(err, "initialize router")
+	}
+	err = s.startComponents(adapter.StartStateStart,
 		boxComponent{"router", s.router},
 		boxComponent{"dns-router", s.dnsRouter},
 	)
@@ -678,7 +761,6 @@ func (s *Box) start() error {
 		s.scope.Add(s.ntpService.Close)
 	}
 	err = s.startComponents(adapter.StartStateStart,
-		boxComponent{"endpoint", s.endpoint},
 		boxComponent{"certificate-provider", s.certificateProvider},
 		boxComponent{"inbound", s.inbound},
 		boxComponent{"service", s.service},
@@ -730,6 +812,11 @@ func (s *Box) start() error {
 }
 
 func (s *Box) Close() error {
+	s.closed.Store(true)
+	if check := service.PtrFromContext[leakcheck.Check](s.scope.Context()); check != nil {
+		stop := check.WatchClose()
+		defer stop()
+	}
 	return s.scope.Close()
 }
 

@@ -324,8 +324,8 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
-	if len(options.ClashMode) > 0 {
-		item := NewClashModeItem(ctx, options.ClashMode)
+	if clashModes := option.NormalizeClashModes(options.ClashMode); len(clashModes) > 0 {
+		item := NewClashModeItem(ctx, clashModes)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}
@@ -366,6 +366,11 @@ func NewDefaultDNSRule(ctx context.Context, logger log.ContextLogger, options op
 	}
 	if len(options.DefaultInterfaceAddress) > 0 {
 		item := NewDefaultInterfaceAddressItem(networkManager, options.DefaultInterfaceAddress)
+		rule.items = append(rule.items, item)
+		rule.allItems = append(rule.allItems, item)
+	}
+	if len(options.GatewayMACAddress) > 0 {
+		item := NewGatewayMACAddressItem(networkManager, options.GatewayMACAddress)
 		rule.items = append(rule.items, item)
 		rule.allItems = append(rule.allItems, item)
 	}

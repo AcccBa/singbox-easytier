@@ -2,7 +2,7 @@ package io.nekohasekai.sfa.database
 
 import android.os.Build
 import androidx.room.Room
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.hasTunInbound
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.BuildConfig
 import io.nekohasekai.sfa.bg.ProxyService
@@ -131,32 +131,36 @@ object Settings {
 
     var cachedUpdateInfo by dataStore.string(SettingsKey.CACHED_UPDATE_INFO) { "" }
     var cachedApkPath by dataStore.string(SettingsKey.CACHED_APK_PATH) { "" }
+    var cachedApkDownloadUrl by dataStore.string(SettingsKey.CACHED_APK_DOWNLOAD_URL) { "" }
     var lastShownUpdateVersion by dataStore.int(SettingsKey.LAST_SHOWN_UPDATE_VERSION) { 0 }
+    var lastShownUpdateVersionName by dataStore.string(SettingsKey.LAST_SHOWN_UPDATE_VERSION_NAME) { "" }
 
     fun serviceClass(): Class<*> = when (serviceMode) {
         ServiceMode.VPN -> VPNService::class.java
         else -> ProxyService::class.java
     }
 
-    suspend fun rebuildServiceMode(): Boolean {
-        var newMode = ServiceMode.NORMAL
+    suspend fun rebuildServiceMode() {
+        val newMode = detectServiceMode()
+        if (serviceMode != newMode) {
+            serviceMode = newMode
+        }
+    }
+
+    suspend fun detectServiceMode(): String {
         try {
             if (needVPNService()) {
-                newMode = ServiceMode.VPN
+                return ServiceMode.VPN
             }
         } catch (_: Exception) {
         }
-        if (serviceMode == newMode) {
-            return false
-        }
-        serviceMode = newMode
-        return true
+        return ServiceMode.NORMAL
     }
 
     private suspend fun needVPNService(): Boolean {
         val selectedProfileId = selectedProfile
         if (selectedProfileId == -1L) return false
         val profile = ProfileManager.get(selectedProfileId) ?: return false
-        return Libbox.hasTunInbound(File(profile.typed.path).readText())
+        return hasTunInbound(File(profile.typed.path).readText())
     }
 }

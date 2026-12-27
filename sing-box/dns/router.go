@@ -42,6 +42,7 @@ type Router struct {
 	outbound               adapter.OutboundManager
 	powerManager           *powerreport.Manager
 	client                 adapter.DNSClient
+	clientStartOnce        sync.Once
 	rawRules               []option.DNSRule
 	rules                  []adapter.DNSRule
 	defaultDomainStrategy  C.DomainStrategy
@@ -141,18 +142,23 @@ func (r *Router) Initialize(rules []option.DNSRule) error {
 func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
+	case adapter.StartStateInitialize:
+		monitor.Start("initialize DNS client")
+		r.clientStartOnce.Do(r.client.Start)
+		monitor.Finish()
 	case adapter.StartStateStart:
 		scope.Add(func() error {
 			r.rulesAccess.Lock()
 			r.closing = true
 			runtimeRules := r.rules
 			r.rules = nil
+			r.ruleByUUID = nil
 			r.rulesAccess.Unlock()
 			closeRules(runtimeRules)
 			return nil
 		})
 		monitor.Start("initialize DNS client")
-		r.client.Start()
+		r.clientStartOnce.Do(r.client.Start)
 		monitor.Finish()
 
 		monitor.Start("initialize DNS rules")
@@ -207,7 +213,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
 			r.logger.Warn(warning)
 		}
 	}
-	err = validateEvaluateFakeIPRules(r.rawRules, r.transport)
+	err = validateRuleActionServers(r.rawRules, r.transport)
 	if err != nil {
 		return nil, false, dnsRuleModeFlags{}, err
 	}
@@ -581,14 +587,23 @@ func resolveRejectRcode(actionRcode int, defaultRcode int) int {
 }
 
 func dnsRejectResponse(message *mDNS.Msg, actionRcode int, defaultRcode int) *mDNS.Msg {
-	return &mDNS.Msg{
+	rcode := resolveRejectRcode(actionRcode, defaultRcode)
+	requestEDNS := message.IsEdns0()
+	if requestEDNS == nil && rcode > 0xF {
+		rcode = mDNS.RcodeRefused
+	}
+	response := &mDNS.Msg{
 		MsgHdr: mDNS.MsgHdr{
 			Id:       message.Id,
-			Rcode:    resolveRejectRcode(actionRcode, defaultRcode),
+			Rcode:    rcode,
 			Response: true,
 		},
 		Question: []mDNS.Question{message.Question[0]},
 	}
+	if requestEDNS != nil {
+		response.SetEdns0(1232, requestEDNS.Do())
+	}
+	return response
 }
 
 func (r *Router) finalizeExchangeOptions(options adapter.DNSQueryOptions) adapter.DNSQueryOptions {
@@ -1133,7 +1148,8 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Destination = M.Socksaddr{}
 	metadata.SniffHost = ""
-	metadata.CacheIPs = nil
+	metadata.ClearResolvedAddresses()
+	metadata.IPVersion = 0
 	metadata.QueryType = message.Question[0].Qtype
 	metadata.DNSResponse = nil
 	metadata.NamedDNSResponses = nil
@@ -1157,17 +1173,32 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 }
 
 func (r *Router) recordReverseMapping(message *mDNS.Msg, response *mDNS.Msg, transport adapter.DNSTransport) {
-	if r.dnsReverseMapping != nil && len(message.Question) > 0 && response != nil && len(response.Answer) > 0 {
-		if transport == nil || transport.Type() != C.DNSTypeFakeIP {
-			for _, answer := range response.Answer {
-				switch record := answer.(type) {
-				case *mDNS.A:
-					r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.A), FqdnToDomain(record.Hdr.Name), time.Duration(record.Hdr.Ttl)*time.Second)
-				case *mDNS.AAAA:
-					r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.AAAA), FqdnToDomain(record.Hdr.Name), time.Duration(record.Hdr.Ttl)*time.Second)
-				}
-			}
+	if r.dnsReverseMapping == nil || len(message.Question) == 0 || response == nil || response.Rcode != mDNS.RcodeSuccess {
+		return
+	}
+	if transport != nil && transport.Type() == C.DNSTypeFakeIP {
+		return
+	}
+	domain := FqdnToDomain(message.Question[0].Name)
+	for _, answer := range response.Answer {
+		var address netip.Addr
+		switch record := answer.(type) {
+		case *mDNS.A:
+			address = M.AddrFromIP(record.A)
+		case *mDNS.AAAA:
+			address = M.AddrFromIP(record.AAAA)
+		default:
+			continue
 		}
+		if !address.IsValid() {
+			continue
+		}
+		lifetime := time.Duration(max(answer.Header().Ttl, 1)) * time.Second
+		mappedDomain, expireAt, loaded := r.dnsReverseMapping.GetWithLifetime(address)
+		if loaded && mappedDomain == domain && time.Until(expireAt) >= lifetime {
+			continue
+		}
+		r.dnsReverseMapping.AddWithLifetime(address, domain, lifetime)
 	}
 }
 
@@ -1235,13 +1266,18 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	} else if !exchangeCtx.legacyDNSMode {
 		exchangeResult := r.exchangeWithRules(ctx, exchangeCtx.rules, message, options, true)
 		response, transport, err = exchangeResult.response, exchangeResult.transport, exchangeResult.err
+		if err != nil && exchangeResult.rejectAction == nil {
+			r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+		}
 	} else {
 		response, transport, err = r.exchangeLegacy(ctx, exchangeCtx, message, options)
 	}
 	if err != nil {
 		return nil, err
 	}
-	r.recordReverseMapping(message, response, transport)
+	if !options.DisableReverseMapping {
+		r.recordReverseMapping(message, response, transport)
+	}
 	return response, nil
 }
 
@@ -1255,26 +1291,31 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 	if options.Transport != nil {
 		transport := options.Transport
 		r.client.ExchangeAsync(ctx, transport, message, r.finalizeExchangeOptions(options), nil, func(response *mDNS.Msg, exchangeErr error) {
-			r.finishExchangeAsync(message, transport, response, exchangeErr, callback)
+			r.finishExchangeAsync(message, options, transport, response, exchangeErr, callback)
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
-			r.finishExchangeAsync(message, result.transport, result.response, result.err, callback)
+			if result.err != nil && result.rejectAction == nil {
+				r.logger.ErrorContext(ctx, E.Cause(result.err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+			}
+			r.finishExchangeAsync(message, options, result.transport, result.response, result.err, callback)
 		})
 	} else {
 		go func() {
 			response, transport, exchangeErr := r.exchangeLegacy(ctx, exchangeCtx, message, options)
-			r.finishExchangeAsync(message, transport, response, exchangeErr, callback)
+			r.finishExchangeAsync(message, options, transport, response, exchangeErr, callback)
 		}()
 	}
 }
 
-func (r *Router) finishExchangeAsync(message *mDNS.Msg, transport adapter.DNSTransport, response *mDNS.Msg, err error, callback func(response *mDNS.Msg, err error)) {
+func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQueryOptions, transport adapter.DNSTransport, response *mDNS.Msg, err error, callback func(response *mDNS.Msg, err error)) {
 	if err != nil {
 		callback(nil, err)
 		return
 	}
-	r.recordReverseMapping(message, response, transport)
+	if !options.DisableReverseMapping {
+		r.recordReverseMapping(message, response, transport)
+	}
 	callback(response, nil)
 }
 
@@ -1316,7 +1357,8 @@ func (r *Router) Lookup(ctx context.Context, domain string, options adapter.DNSQ
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Destination = M.Socksaddr{}
 	metadata.SniffHost = ""
-	metadata.CacheIPs = nil
+	metadata.ClearResolvedAddresses()
+	metadata.IPVersion = 0
 	metadata.Domain = FqdnToDomain(domain)
 	metadata.DNSResponse = nil
 	metadata.NamedDNSResponses = nil
@@ -1550,6 +1592,7 @@ func (r *Router) ClearCache() {
 	if r.platformInterface != nil {
 		r.platformInterface.ClearDNSCache()
 	}
+	service.FromContext[adapter.NetworkManager](r.ctx).FlushSystemDNSCache()
 	if r.dnsReverseMapping != nil {
 		r.dnsReverseMapping.Purge()
 	}
@@ -1762,23 +1805,19 @@ func validateLegacyDNSModeDisabledRules(router adapter.Router, rules []option.DN
 	return warnings, nil
 }
 
-func validateEvaluateFakeIPRules(rules []option.DNSRule, transportManager adapter.DNSTransportManager) error {
-	if transportManager == nil {
-		return nil
-	}
+func validateRuleActionServers(rules []option.DNSRule, transportManager adapter.DNSTransportManager) error {
 	for i, rule := range rules {
-		if dnsRuleActionType(rule) != C.RuleActionTypeEvaluate {
-			continue
-		}
 		server := dnsRuleActionServer(rule)
 		if server == "" {
 			continue
 		}
 		transport, loaded := transportManager.Transport(server)
-		if !loaded || transport.Type() != C.DNSTypeFakeIP {
-			continue
+		if !loaded {
+			return E.New("dns rule[", i, "]: server not found: ", server)
 		}
-		return E.New("dns rule[", i, "]: evaluate action cannot use fakeip server: ", server)
+		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate && transport.Type() == C.DNSTypeFakeIP {
+			return E.New("dns rule[", i, "]: evaluate action cannot use fakeip server: ", server)
+		}
 	}
 	return nil
 }

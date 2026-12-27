@@ -43,10 +43,7 @@ func (s *sharedRewrite) NewConnection(ctx context.Context, conn net.Conn, metada
 		conn.Close()
 		return
 	}
-	metadata.Inbound = s.inbound.Tag()
-	metadata.InboundType = s.inbound.Type()
-	metadata.Source = M.SocksaddrFromNetIP(client)
-	metadata.Destination = M.SocksaddrFromNetIP(original.Destination)
+	metadata = s.inbound.routeMetadata(metadata, M.SocksaddrFromNetIP(client), M.SocksaddrFromNetIP(original.Destination))
 	metadata.SourceMACAddress = original.SourceMAC
 	onClose = N.AppendClose(onClose, func(error) {
 		s.releaseFlow(flow)
@@ -131,12 +128,7 @@ func (s *sharedRewrite) NewOOBPacketBatch(buffers []*buf.Buffer, oobs [][]byte, 
 }
 
 func (s *sharedRewrite) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	metadata := adapter.InboundContext{
-		Inbound:     s.inbound.Tag(),
-		InboundType: s.inbound.Type(),
-		Source:      source,
-		Destination: destination,
-	}
+	metadata := s.inbound.routeMetadata(adapter.InboundContext{}, source, destination)
 	key, keyLoaded := udpSessionKeyFromContext(ctx)
 	if clientState, loaded := s.sharedUDPClientTable.load(key); keyLoaded && loaded {
 		metadata.SourceMACAddress = clientState.sourceMACAddress()
@@ -147,7 +139,7 @@ func (s *sharedRewrite) NewPacketConnectionEx(ctx context.Context, conn N.Packet
 func (s *sharedRewrite) preparePacketConnection(key udpSessionKey, source M.Socksaddr, destination M.Socksaddr, _ any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
 	ctx := log.ContextWithNewID(s.inbound.ctx)
 	ctx = context.WithValue(ctx, udpNATContextKey{}, key)
-	clientState := s.sharedUDPClientTable.loadOrCreate(key)
+	clientState := s.sharedUDPClientTable.claimNATState(key)
 	writer := &sharedPacketWriter{
 		sharedRewrite: s,
 		key:           key,
@@ -189,7 +181,9 @@ func (w *sharedPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 	defer w.sharedRewrite.lifecycleAccess.RUnlock()
 	binding, err := w.ensureReplyBinding(destination.AddrPort())
 	if err != nil {
-		return E.Cause(err, "recover missing shared-network UDP token for ", destination)
+		var rejected udpReplyRejected
+		rejected.reject(E.Cause(err, "recover missing shared-network UDP token for ", destination))
+		return rejected.err()
 	}
 	return w.sharedRewrite.listeners.writeUDP(buffer.Bytes(), binding.packetInfo, w.key.Source, binding.address)
 }
@@ -201,18 +195,30 @@ func (w *sharedPacketWriter) WritePacketBatch(buffers []*buf.Buffer, destination
 	}
 	w.sharedRewrite.lifecycleAccess.RLock()
 	defer w.sharedRewrite.lifecycleAccess.RUnlock()
-	packetInfos := make([][]byte, len(buffers))
-	sources := make([]netip.Addr, len(buffers))
+	scratch := acquireUDPBatchMetadata(len(buffers))
+	defer releaseUDPBatchMetadata(scratch)
+	var rejected udpReplyRejected
+	kept := 0
 	for index, destination := range destinations {
 		binding, err := w.ensureReplyBinding(destination.AddrPort())
 		if err != nil {
-			buf.ReleaseMulti(buffers)
-			return E.Cause(err, "recover missing shared-network UDP token for ", destination)
+			buffers[index].Release()
+			rejected.reject(E.Cause(err, "recover missing shared-network UDP token for ", destination))
+			continue
 		}
-		packetInfos[index] = binding.packetInfo
-		sources[index] = binding.address
+		buffers[kept] = buffers[index]
+		scratch.packetInfos[kept] = binding.packetInfo
+		scratch.sources[kept] = binding.address
+		kept++
 	}
-	return w.sharedRewrite.listeners.writeUDPBatch(buffers, packetInfos, w.key.Source, sources)
+	if kept == 0 {
+		return rejected.err()
+	}
+	clear(buffers[kept:])
+	return errors.Join(
+		w.sharedRewrite.listeners.writeUDPBatch(buffers[:kept], scratch.packetInfos[:kept], w.key.Source, scratch.sources[:kept]),
+		rejected.err(),
+	)
 }
 
 func (w *sharedPacketWriter) ensureReplyBinding(destination netip.AddrPort) (sharedUDPRedirectBinding, error) {

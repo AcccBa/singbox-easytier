@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-box/transport/masque"
 	"github.com/sagernet/sing-tun"
+	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -28,8 +29,10 @@ func RegisterEndpoint(registry *endpoint.Registry) {
 
 type endpointBase struct {
 	endpoint.Adapter
-	router adapter.Router
-	logger log.ContextLogger
+	router  adapter.Router
+	logger  log.ContextLogger
+	system  bool
+	network adapter.NetworkManager
 }
 
 func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun.Handler, options option.MASQUEEndpointOptions, udpTimeout time.Duration, address []netip.Prefix) *device.Options {
@@ -42,21 +45,22 @@ func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun
 	}
 
 	return &device.Options{
-		Context:             ctx,
-		Logger:              logger,
-		System:              options.System,
-		GSO:                 gso,
-		Handler:             handler,
-		UDPTimeout:          udpTimeout,
-		ICMPTimeout:         C.ICMPTimeout,
-		UDPMapping:          tun.NATMapping(options.UDPMapping),
-		UDPFiltering:        tun.NATFiltering(options.UDPFiltering),
-		UDPNATMax:           options.UDPNATMax,
-		InterfaceFinder:     service.FromContext[adapter.NetworkManager](ctx).InterfaceFinder(),
-		Name:                options.Name,
-		NamePrefix:          "masque",
-		MTU:                 options.MTU,
-		PacketFrontHeadroom: masque.PacketHeadroom,
+		TCPCongestionControl: string(options.TCPCongestionControl),
+		Context:              ctx,
+		Logger:               logger,
+		System:               options.System,
+		GSO:                  gso,
+		Handler:              handler,
+		UDPTimeout:           udpTimeout,
+		ICMPTimeout:          C.ICMPTimeout,
+		UDPMapping:           tun.NATMapping(options.UDPMapping),
+		UDPFiltering:         tun.NATFiltering(options.UDPFiltering),
+		UDPNATMax:            options.UDPNATMax,
+		InterfaceFinder:      service.FromContext[adapter.NetworkManager](ctx).InterfaceFinder(),
+		Name:                 options.Name,
+		NamePrefix:           "masque",
+		MTU:                  options.MTU,
+		PacketFrontHeadroom:  masque.PacketHeadroom,
 		Configuration: device.Configuration{
 			MTU:     options.MTU,
 			Address: address,
@@ -64,10 +68,11 @@ func newDeviceOptions(ctx context.Context, logger log.ContextLogger, handler tun
 	}
 }
 
-func (e *endpointBase) newConnection(ctx context.Context, endpoint adapter.Endpoint, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (e *endpointBase) newConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
-	metadata.Inbound = endpoint.Tag()
-	metadata.InboundType = endpoint.Type()
+	metadata.Inbound = e.Tag()
+	metadata.InboundType = e.Type()
+	metadata.User = user
 	metadata.Source = source
 	if isLocalAddress(localAddresses, destination.Addr) {
 		metadata.OriginDestination = destination
@@ -79,10 +84,11 @@ func (e *endpointBase) newConnection(ctx context.Context, endpoint adapter.Endpo
 	e.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (e *endpointBase) newPacketConnection(ctx context.Context, endpoint adapter.Endpoint, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
+func (e *endpointBase) newPacketConnection(ctx context.Context, user string, localAddresses []netip.Prefix, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
 	var metadata adapter.InboundContext
-	metadata.Inbound = endpoint.Tag()
-	metadata.InboundType = endpoint.Type()
+	metadata.Inbound = e.Tag()
+	metadata.InboundType = e.Type()
+	metadata.User = user
 	metadata.Source = source
 	if isLocalAddress(localAddresses, destination.Addr) {
 		metadata.OriginDestination = destination
@@ -95,10 +101,11 @@ func (e *endpointBase) newPacketConnection(ctx context.Context, endpoint adapter
 	e.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
 }
 
-func (e *endpointBase) newDNSPacket(ctx context.Context, endpoint adapter.Endpoint, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
+func (e *endpointBase) newDNSPacket(ctx context.Context, user string, payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
 	var metadata adapter.InboundContext
-	metadata.Inbound = endpoint.Tag()
-	metadata.InboundType = endpoint.Type()
+	metadata.Inbound = e.Tag()
+	metadata.InboundType = e.Type()
+	metadata.User = user
 	metadata.Network = N.NetworkUDP
 	metadata.Source = source
 	metadata.Destination = destination
@@ -107,11 +114,14 @@ func (e *endpointBase) newDNSPacket(ctx context.Context, endpoint adapter.Endpoi
 	e.router.HijackDNSPacket(ctx, payload, writer, metadata)
 }
 
-func (e *endpointBase) judgeFlow(endpoint adapter.Endpoint, localAddresses []netip.Prefix, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
+func (e *endpointBase) judgeFlow(ctx context.Context, user string, localAddresses []netip.Prefix, network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
 	if isLocalAddress(localAddresses, destination.Addr()) {
-		return tun.FlowVerdict{Action: tun.ActionAccept}
+		if e.system {
+			return tun.FlowVerdict{Action: tun.ActionAccept}
+		}
+		return adapter.JudgeHostFlow(ctx, e.network, e.logger, network, source, destination)
 	}
-	return adapter.JudgeFlow(e.router, adapter.InboundContext{Inbound: endpoint.Tag(), InboundType: endpoint.Type()}, network, source, destination, firstPacket)
+	return adapter.JudgeFlow(e.router, adapter.InboundContext{Inbound: e.Tag(), InboundType: e.Type(), User: user}, network, source, destination, firstPacket)
 }
 
 func isLocalAddress(localAddresses []netip.Prefix, address netip.Addr) bool {
@@ -125,4 +135,23 @@ func loopbackAddressFor(address netip.Addr) netip.Addr {
 		return netip.AddrFrom4([4]uint8{127, 0, 0, 1})
 	}
 	return netip.IPv6Loopback()
+}
+
+func preferredProtocol(metadata *adapter.InboundContext, address netip.Addr) uint8 {
+	if metadata == nil {
+		return 0
+	}
+	switch metadata.Network {
+	case N.NetworkTCP:
+		return uint8(header.TCPProtocolNumber)
+	case N.NetworkUDP:
+		return uint8(header.UDPProtocolNumber)
+	case N.NetworkICMP:
+		if address.Is6() {
+			return uint8(header.ICMPv6ProtocolNumber)
+		}
+		return uint8(header.ICMPv4ProtocolNumber)
+	default:
+		return 0
+	}
 }

@@ -6,15 +6,15 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/badhttp"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/common/tls"
@@ -30,7 +30,6 @@ import (
 	N "github.com/sagernet/sing/common/network"
 
 	mDNS "github.com/miekg/dns"
-	"golang.org/x/net/http2"
 )
 
 const MimeType = "application/dns-message"
@@ -66,41 +65,48 @@ func NewHTTPS(ctx context.Context, logger log.ContextLogger, tag string, options
 	}
 	tlsOptions := common.PtrValueOrDefault(options.TLS)
 	tlsOptions.Enabled = true
-	tlsConfig, err := tls.NewClient(ctx, logger, options.Server, tlsOptions)
+	tlsConfig, err := tls.NewClientWithOptions(tls.ClientOptions{
+		Context:        ctx,
+		Logger:         logger,
+		ServerAddress:  options.Server,
+		Options:        tlsOptions,
+		DomainResolver: options.DomainResolver,
+		DirectResolver: true,
+	})
 	if err != nil {
 		return nil, err
 	}
 	if len(tlsConfig.NextProtos()) == 0 {
-		tlsConfig.SetNextProtos([]string{http2.NextProtoTLS, "http/1.1"})
+		tlsConfig.SetNextProtos([]string{"h2", "http/1.1"})
 	}
 	headers := options.Headers.Build()
-	host := headers.Get("Host")
-	if host != "" {
+	destinationURL := url.URL{Scheme: "https"}
+	if host := headers.Get("Host"); host != "" {
 		headers.Del("Host")
+		destinationURL.Host = host
+	} else if tlsConfig.ServerName() != "" {
+		destinationURL.Host = badhttp.FormatHostPort(tlsConfig.ServerName(), options.ServerPort, 443)
 	} else {
-		if tlsConfig.ServerName() != "" {
-			host = tlsConfig.ServerName()
-		} else {
-			host = options.Server
-		}
-	}
-	destinationURL := url.URL{
-		Scheme: "https",
-		Host:   host,
-	}
-	if destinationURL.Host == "" {
-		destinationURL.Host = options.Server
-	}
-	if options.ServerPort != 0 && options.ServerPort != 443 {
-		destinationURL.Host = net.JoinHostPort(destinationURL.Host, strconv.Itoa(int(options.ServerPort)))
+		destinationURL.Host = badhttp.FormatHostPort(options.Server, options.ServerPort, 443)
 	}
 	path := options.Path
 	if path == "" {
 		path = "/dns-query"
 	}
-	err = badhttp.URLSetPath(&destinationURL, path)
+	pathPart, rawQuery, hasQuery := strings.Cut(path, "?")
+	err = badhttp.URLSetPath(&destinationURL, pathPart)
 	if err != nil {
 		return nil, err
+	}
+	if hasQuery {
+		if strings.EqualFold(options.Method, http.MethodGet) {
+			if _, err = url.ParseQuery(rawQuery); err != nil {
+				return nil, E.Cause(err, "parse path query")
+			}
+		} else if _, err = url.QueryUnescape(rawQuery); err != nil {
+			return nil, E.Cause(err, "parse path query")
+		}
+		destinationURL.RawQuery = rawQuery
 	}
 	serverAddr := options.DNSServerAddressOptions.Build()
 	if serverAddr.Port == 0 {
@@ -221,7 +227,7 @@ func (t *HTTPSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, c
 }
 
 func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
-	exMessage := *message
+	exMessage := message.Copy()
 	exMessage.Id = 0
 	exMessage.Compress = true
 	requestBuffer := buf.NewSize(1 + message.Len())
@@ -251,9 +257,19 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
 		request.Header.Set("Content-Type", MimeType)
 	}
 	request.Header.Set("Accept", MimeType)
-	t.transportAccess.Lock()
-	currentTransport := t.transport
-	t.transportAccess.Unlock()
+	var currentTransport *HTTPSTransportWrapper
+	if endpoint.StartupOwnerFromContext(ctx) != nil {
+		// Endpoint underlay/peer resolutions must not coalesce onto an outer
+		// http2 dial that may itself be blocked waiting on that endpoint.
+		var fallback atomic.Bool
+		fallback.Store(t.fallback.Load())
+		currentTransport = NewHTTPSTransportWrapper(t.dialer, t.serverAddr, &fallback)
+		defer currentTransport.Close()
+	} else {
+		t.transportAccess.Lock()
+		currentTransport = t.transport
+		t.transportAccess.Unlock()
+	}
 	response, err := currentTransport.RoundTrip(request)
 	requestBuffer.Release()
 	if err != nil {

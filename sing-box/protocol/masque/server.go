@@ -12,7 +12,6 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/endpoint"
 	"github.com/sagernet/sing-box/common/dialer"
-	"github.com/sagernet/sing-box/common/iponly"
 	"github.com/sagernet/sing-box/common/listener"
 	"github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
@@ -37,6 +36,7 @@ var (
 	_ adapter.OutboundWithPreferredRoutes = (*ServerEndpoint)(nil)
 	_ adapter.FlowOutboundDomainResolver  = (*ServerEndpoint)(nil)
 	_ adapter.ConnectionHandler           = (*serverConnectionHandler)(nil)
+	_ adapter.LocalAddressEndpoint        = (*ServerEndpoint)(nil)
 	_ dialer.PacketDialerWithDestination  = (*ServerEndpoint)(nil)
 	_ masque.ServerHandler                = (*ServerEndpoint)(nil)
 )
@@ -55,11 +55,15 @@ type ServerEndpoint struct {
 	deviceOptions        *device.Options
 	device               device.Device
 	localAddresses       []netip.Prefix
+	localAddressSnapshot adapter.EndpointLocalAddresses
 	started              atomic.Bool
 	innerDNSQueryOptions adapter.DNSQueryOptions
 }
 
 func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MASQUEServerEndpointOptions) (adapter.Endpoint, error) {
+	if err := options.TCPCongestionControl.Validate(); err != nil {
+		return nil, err
+	}
 	if err := options.H3CongestionControl.Validate(options.Versions(), true); err != nil {
 		return nil, err
 	}
@@ -92,6 +96,8 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 			Adapter: endpoint.NewAdapter(C.TypeMASQUEServer, tag, []string{N.NetworkTCP, N.NetworkUDP, N.NetworkICMP}, nil),
 			router:  router,
 			logger:  logger,
+			system:  options.System,
+			network: service.FromContext[adapter.NetworkManager](ctx),
 		},
 		ctx:                  ctx,
 		dnsRouter:            service.FromContext[adapter.DNSRouter](ctx),
@@ -100,27 +106,42 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 		quicOptions:          options.HTTP3Options,
 		h3CongestionControl:  options.H3CongestionControl,
 		localAddresses:       options.Address,
+		localAddressSnapshot: endpoint.BuildLocalAddresses(options.Address, options.System),
+	}
+	userAddressPools, err := option.BuildVPNAddressPools(common.Map(options.Users, func(user option.MASQUEServerUser) option.VPNServerUser {
+		return user.VPNServerUser
+	}), options.Address)
+	if err != nil {
+		return nil, err
+	}
+	userAllowedRoutes, err := buildAllowedRoutes(options.Users, options.Address)
+	if err != nil {
+		return nil, err
 	}
 	server, err := masque.NewServer(masque.ServerOptions{
-		Context:         ctx,
-		Logger:          logger,
-		Path:            options.Path,
-		Address:         options.Address,
-		AdvertiseRoutes: options.AdvertiseRoutes,
-		Resolve:         serverEndpoint.resolve,
-		Handler:         serverEndpoint,
+		Context:           ctx,
+		Logger:            logger,
+		Path:              options.Path,
+		Address:           options.Address,
+		UserAddressPools:  userAddressPools,
+		UserAllowedRoutes: userAllowedRoutes,
+		AdvertiseRoutes:   options.AdvertiseRoutes,
+		Resolve:           serverEndpoint.resolve,
+		Handler:           serverEndpoint,
 	})
 	if err != nil {
 		return nil, err
 	}
 	serverEndpoint.server = server
 	serverEndpoint.httpServer = http.NewServer(http.ServerOptions{
-		Authenticator: auth.NewAuthenticator(options.Users),
-		Logger:        logger,
-		HTTP1:         serveHTTP1,
-		HTTP2:         serveHTTP2,
-		HTTP2Options:  options.HTTP2Options,
-		Tunnels:       map[string]http.TunnelHandler{"connect-ip": server},
+		Authenticator: auth.NewAuthenticator(common.Map(options.Users, func(user option.MASQUEServerUser) auth.User {
+			return auth.User{Username: user.Username, Password: user.Password}
+		})),
+		Logger:       logger,
+		HTTP1:        serveHTTP1,
+		HTTP2:        serveHTTP2,
+		HTTP2Options: options.HTTP2Options,
+		Tunnels:      map[string]http.TunnelHandler{"connect-ip": server},
 	})
 	if options.TLS != nil {
 		tlsConfig, tlsErr := tls.NewServerWithOptions(tls.ServerOptions{
@@ -151,6 +172,41 @@ func NewServerEndpoint(ctx context.Context, router adapter.Router, logger log.Co
 	serverEndpoint.deviceOptions = newDeviceOptions(ctx, logger, serverEndpoint, options.MASQUEEndpointOptions, time.Duration(options.UDPTimeout), options.Address)
 	serverEndpoint.deviceOptions.Route = server.RouteOutbound
 	return serverEndpoint, nil
+}
+
+func buildAllowedRoutes(users []option.MASQUEServerUser, addresses []netip.Prefix) (map[string][]netip.Prefix, error) {
+	allowedRoutes := make(map[string][]netip.Prefix)
+	for userIndex, user := range users {
+		if len(user.AllowedRoutes) == 0 {
+			continue
+		}
+		if user.Username == "" {
+			return nil, E.New("users[", userIndex, "].allowed_routes requires a username")
+		}
+		if previous, loaded := allowedRoutes[user.Username]; loaded {
+			if !slices.Equal(previous, user.AllowedRoutes) {
+				return nil, E.New("users[", userIndex, "].allowed_routes conflicts with another entry for the same username")
+			}
+			continue
+		}
+		for prefixIndex, prefix := range user.AllowedRoutes {
+			if !prefix.IsValid() || prefix != prefix.Masked() {
+				return nil, E.New("users[", userIndex, "].allowed_routes[", prefixIndex, "]: expected a network prefix, got ", prefix)
+			}
+			if slices.ContainsFunc(addresses, func(address netip.Prefix) bool {
+				return address.Bits() <= prefix.Bits() && address.Contains(prefix.Addr())
+			}) {
+				return nil, E.New("users[", userIndex, "].allowed_routes[", prefixIndex, "]: ", prefix, " is inside the server address pools")
+			}
+			for username, routes := range allowedRoutes {
+				if slices.ContainsFunc(routes, prefix.Overlaps) {
+					return nil, E.New("users[", userIndex, "].allowed_routes[", prefixIndex, "]: ", prefix, " overlaps with the allowed routes of user ", username)
+				}
+			}
+		}
+		allowedRoutes[user.Username] = user.AllowedRoutes
+	}
+	return allowedRoutes, nil
 }
 
 func (s *ServerEndpoint) resolve(ctx context.Context, domain string) ([]netip.Addr, error) {
@@ -219,9 +275,11 @@ func (h *serverConnectionHandler) NewConnection(ctx context.Context, conn net.Co
 }
 
 func (s *ServerEndpoint) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
-	err := s.device.WriteInboundBuffers(packetBuffers)
-	buf.ReleaseMulti(packetBuffers)
-	return err
+	return s.device.WriteInboundBuffers(packetBuffers)
+}
+
+func (s *ServerEndpoint) WaitWriteInboundBuffers(packetBuffers []*buf.Buffer) error {
+	return s.device.WaitWriteInboundBuffers(packetBuffers)
 }
 
 func (s *ServerEndpoint) FrontHeadroom() int {
@@ -234,6 +292,13 @@ func (s *ServerEndpoint) NewOutboundQueue(handler func(packetBuffers []*buf.Buff
 
 func (s *ServerEndpoint) PreMatchFlow(network string, destination netip.Addr) adapter.PreMatchAction {
 	return adapter.PreMatchFlow
+}
+
+func (s *ServerEndpoint) LocalAddresses() adapter.EndpointLocalAddresses {
+	if !s.started.Load() {
+		return adapter.EndpointLocalAddresses{}
+	}
+	return s.localAddressSnapshot
 }
 
 func (s *ServerEndpoint) FlowDomainResolveOptions() adapter.DNSQueryOptions {
@@ -261,11 +326,11 @@ func (s *ServerEndpoint) DetachReturn(returnPath tun.Return) error {
 }
 
 func (s *ServerEndpoint) JudgeFlow(network uint8, source netip.AddrPort, destination netip.AddrPort, firstPacket []byte) tun.FlowVerdict {
-	return s.judgeFlow(s, s.localAddresses, network, source, destination, firstPacket)
+	return s.judgeFlow(s.ctx, s.server.AuthenticatedUsername(source.Addr()), s.localAddresses, network, source, destination, firstPacket)
 }
 
 func (s *ServerEndpoint) NewDNSPacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, writer N.PacketWriter) {
-	s.newDNSPacket(log.ContextWithNewID(s.ctx), s, payload, source, destination, writer)
+	s.newDNSPacket(log.ContextWithNewID(s.ctx), s.server.AuthenticatedUsername(source.Addr), payload, source, destination, writer)
 }
 
 func (s *ServerEndpoint) WritePackets(packets [][]byte) error {
@@ -285,11 +350,11 @@ func (s *ServerEndpoint) writePacketBuffers(packetBuffers []*buf.Buffer) error {
 }
 
 func (s *ServerEndpoint) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newConnection(ctx, s, s.localAddresses, conn, source, destination, onClose)
+	s.newConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, onClose)
 }
 
 func (s *ServerEndpoint) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
-	s.newPacketConnection(ctx, s, s.localAddresses, conn, source, destination, onClose)
+	s.newPacketConnection(ctx, s.server.AuthenticatedUsername(source.Addr), s.localAddresses, conn, source, destination, onClose)
 }
 
 func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -302,17 +367,18 @@ func (s *ServerEndpoint) DialContext(ctx context.Context, network string, destin
 	if !s.started.Load() {
 		return nil, E.New("endpoint is not ready yet")
 	}
+	localDialer := endpoint.NewLocalAwareDialer(s.ctx, s, s.device)
 	if destination.IsDomain() {
 		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, s.innerDNSQueryOptions)
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, s.device, network, destination, destinationAddresses)
+		return N.DialSerial(ctx, localDialer, network, destination, destinationAddresses)
 	}
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid destination: ", destination)
 	}
-	return s.device.DialContext(ctx, network, destination)
+	return localDialer.DialContext(ctx, network, destination)
 }
 
 func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destination M.Socksaddr) (net.PacketConn, netip.Addr, error) {
@@ -320,25 +386,32 @@ func (s *ServerEndpoint) ListenPacketWithDestination(ctx context.Context, destin
 	if !s.started.Load() {
 		return nil, netip.Addr{}, E.New("endpoint is not ready yet")
 	}
+	localDialer := endpoint.NewLocalAwareDialer(s.ctx, s, s.device)
 	if destination.IsDomain() {
 		destinationAddresses, err := s.dnsRouter.Lookup(ctx, destination.Fqdn, s.innerDNSQueryOptions)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		packetConn, destinationAddress, err := N.ListenSerial(ctx, s.device, destination, destinationAddresses)
+		packetConn, destinationAddress, err := N.ListenSerial(ctx, localDialer, destination, destinationAddresses)
 		if err != nil {
 			return nil, netip.Addr{}, err
 		}
-		return iponly.NewPacketConn(s.logger, packetConn), destinationAddress, nil
+		if localDialer.UsedLocal() {
+			return packetConn, destinationAddress, nil
+		}
+		return endpoint.WrapRemotePacketConn(s.logger, s, packetConn), destinationAddress, nil
 	}
-	packetConn, err := s.device.ListenPacket(ctx, destination)
+	packetConn, err := localDialer.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, netip.Addr{}, err
 	}
-	if destination.IsIP() {
-		return iponly.NewPacketConn(s.logger, packetConn), destination.Addr, nil
+	if localDialer.UsedLocal() {
+		return packetConn, destination.Addr.Unmap(), nil
 	}
-	return iponly.NewPacketConn(s.logger, packetConn), netip.Addr{}, nil
+	if destination.IsIP() {
+		return endpoint.WrapRemotePacketConn(s.logger, s, packetConn), destination.Addr, nil
+	}
+	return endpoint.WrapRemotePacketConn(s.logger, s, packetConn), netip.Addr{}, nil
 }
 
 func (s *ServerEndpoint) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -357,5 +430,5 @@ func (s *ServerEndpoint) PreferredDomain(metadata *adapter.InboundContext, domai
 }
 
 func (s *ServerEndpoint) PreferredAddress(metadata *adapter.InboundContext, address netip.Addr) bool {
-	return s.started.Load() && s.server.Contains(address)
+	return s.started.Load() && s.server.ContainsRoute(address, preferredProtocol(metadata, address))
 }

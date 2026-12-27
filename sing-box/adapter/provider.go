@@ -24,6 +24,12 @@ type ProviderUpdater interface {
 	Update() error
 }
 
+type LocalFileProvider interface {
+	WatchPath() string
+	ReloadFile()
+	ReloadFileIfChanged()
+}
+
 type ProviderSubscriptionInfo interface {
 	SubscriptionInfo() SubscriptionInfo
 }
@@ -49,3 +55,16 @@ type SubscriptionInfo struct {
 }
 
 type ProviderUpdateCallback = func(tag string) error
+
+// ProviderStartNotifier calls each callback once all providers have started,
+// or immediately if their initial load has already completed.
+type ProviderStartNotifier interface {
+	OnProvidersStarted(callback func())
+}
+
+// DomainResolverReferenceTracker updates dynamic outbound/endpoint domain
+// resolver references when providers add, replace, or remove nodes.
+type DomainResolverReferenceTracker interface {
+	UpdateDomainResolvers(tag string, isEndpoint bool, options any)
+	RemoveDomainResolvers(tag string, isEndpoint bool)
+}

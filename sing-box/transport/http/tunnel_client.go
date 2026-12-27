@@ -3,38 +3,72 @@ package http
 import (
 	std_bufio "bufio"
 	"context"
+	stdTLS "crypto/tls"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/sagernet/sing-box/transport/http2client"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
-	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+
+	"golang.org/x/net/http/httpguts"
 )
 
-type tunnelRequest struct {
+const (
+	handshakePending int32 = iota
+	handshakeSucceeded
+	handshakeFailed
+	handshakeTimedOut
+	handshakeClosed
+)
+
+type ClientTunnelRequest struct {
 	protocol            string
 	url                 *url.URL
-	destination         M.Socksaddr
+	http2PlainConnect   bool
 	originAuthorization bool
+	// fastOpen returns the tunnel once the request is sent, before the response
+	// arrives. The response is verified asynchronously under handshakeDeadline
+	// (if the caller context had a deadline) or handshakeTimeout (starting once
+	// the request is sent) and checked on the first read.
+	fastOpen          bool
+	handshakeDeadline time.Time
+	handshakeTimeout  time.Duration
 }
 
-func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (io.ReadWriteCloser, error) {
+func NewClientTunnelRequest(protocol string, path string, http2ConnectMode string) (*ClientTunnelRequest, error) {
+	if !httpguts.ValidHeaderFieldName(protocol) {
+		return nil, E.New("invalid tunnel protocol: ", protocol)
+	}
+	switch http2ConnectMode {
+	case "", "extended", "plain":
+	default:
+		return nil, E.New("unknown HTTP/2 CONNECT mode: ", http2ConnectMode)
+	}
 	requestURL, err := url.ParseRequestURI(path)
 	if err != nil {
 		return nil, E.Cause(err, "parse tunnel path")
 	}
-	conn, stream, err := c.openTunnel(ctx, tunnelRequest{
+	return &ClientTunnelRequest{
 		protocol:            protocol,
 		url:                 &url.URL{Path: requestURL.Path, RawPath: requestURL.RawPath, RawQuery: requestURL.RawQuery},
-		destination:         c.server,
+		http2PlainConnect:   http2ConnectMode == "plain",
 		originAuthorization: true,
-	})
+	}, nil
+}
+
+func (c *Client) OpenTunnel(ctx context.Context, request *ClientTunnelRequest) (io.ReadWriteCloser, error) {
+	conn, stream, err := c.openTunnel(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -44,44 +78,64 @@ func (c *Client) OpenTunnel(ctx context.Context, protocol string, path string) (
 	return conn, nil
 }
 
-func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Conn, DatagramStream, error) {
-	if c.http3Available() {
-		attemptCtx, cancel := c.http3AttemptContext(ctx)
-		stream, err := c.http3.OpenTunnel(attemptCtx, request)
-		err = http3AttemptError(ctx, attemptCtx, err)
-		cancel()
+func (c *Client) openTunnel(ctx context.Context, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
+	if request.fastOpen {
+		requestCopy := *request
+		if requestCopy.handshakeDeadline.IsZero() {
+			if deadline, ok := ctx.Deadline(); ok {
+				requestCopy.handshakeDeadline = deadline
+			}
+		}
+		if requestCopy.handshakeTimeout <= 0 {
+			requestCopy.handshakeTimeout = c.effectiveHandshakeTimeout()
+		}
+		request = &requestCopy
+	}
+	if c.http3Available() && (c.tunnelMode == TunnelModeCloudflareWARP || !c.http3ExtendedConnectUnsupported.Load()) {
+		resetGen := c.http3ResetGeneration()
+		stream, err := c.http3.OpenTunnel(ctx, request)
 		if err == nil {
 			c.clearHTTP3Broken()
 			return nil, stream, nil
 		}
-		if c.disableVersionFallback || !errors.Is(err, ErrHTTP3Unavailable) {
+		if c.disableVersionFallback {
 			return nil, nil, err
 		}
-		c.markHTTP3Broken()
+		if errors.Is(err, errHTTP3ExtendedConnectUnsupported) {
+			c.markHTTP3ExtendedConnectUnsupportedForGen(resetGen)
+		} else if errors.Is(err, ErrHTTP3Unavailable) {
+			c.markHTTP3BrokenForGen(resetGen)
+		} else {
+			return nil, nil, err
+		}
 	}
-	if !extendedConnectAvailable && c.tlsDialer != nil && c.disableVersionFallback {
-		return nil, nil, errExtendedConnectUnavailable
-	}
-	if extendedConnectAvailable && c.tlsDialer != nil && !c.http2Unsupported.Load() && !c.http2ExtendedConnectUnsupported.Load() {
-		clientConn, conn, err := c.acquireHTTP2(ctx)
+	if c.tunnelMode == TunnelModeCloudflareWARP {
+		if c.http2 == nil {
+			return nil, nil, E.New("WARP HTTP/2 requires TLS")
+		}
+		stream, fallback, err := c.openTunnelHTTP2(ctx, request)
+		if fallback != nil {
+			fallback.Close()
+			return nil, nil, ErrHTTP2Unsupported
+		}
 		if err != nil {
 			return nil, nil, err
 		}
-		if clientConn != nil {
-			streamConn, connectErr := c.openTunnelHTTP2(ctx, clientConn, request)
-			if connectErr == nil {
-				return streamConn, nil, nil
-			}
-			if !errors.Is(connectErr, errExtendedConnectUnsupported) || c.disableVersionFallback {
-				return nil, nil, connectErr
-			}
-			c.http2ExtendedConnectUnsupported.Store(true)
-		} else if c.disableVersionFallback {
-			conn.Close()
-			return nil, nil, ErrHTTP2Unsupported
-		} else {
-			return c.openTunnelHTTP1AndClose(ctx, conn, request)
+		return stream, nil, nil
+	}
+	http2Available := c.http2 != nil && !c.http2Unsupported.Load()
+	if http2Available && (request.http2PlainConnect || !c.http2ExtendedConnectUnsupported.Load()) {
+		stream, fallback, err := c.openTunnelHTTP2(ctx, request)
+		if fallback != nil {
+			return c.openTunnelHTTP1AndClose(ctx, fallback, request)
 		}
+		if err == nil {
+			return stream, nil, nil
+		}
+		if !errors.Is(err, http2client.ErrExtendedConnectUnsupported) || c.disableVersionFallback {
+			return nil, nil, err
+		}
+		c.http2ExtendedConnectUnsupported.Store(true)
 	}
 	conn, err := c.http1Dialer.DialContext(ctx, N.NetworkTCP, c.server)
 	if err != nil {
@@ -90,7 +144,7 @@ func (c *Client) openTunnel(ctx context.Context, request tunnelRequest) (net.Con
 	return c.openTunnelHTTP1AndClose(ctx, conn, request)
 }
 
-func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, DatagramStream, error) {
+func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, DatagramStream, error) {
 	tunnelConn, err := c.openTunnelHTTP1(ctx, conn, request)
 	if err != nil {
 		conn.Close()
@@ -102,7 +156,7 @@ func (c *Client) openTunnelHTTP1AndClose(ctx context.Context, conn net.Conn, req
 	return tunnelConn, nil, nil
 }
 
-func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tunnelRequest) (net.Conn, error) {
+func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request *ClientTunnelRequest) (net.Conn, error) {
 	stop := context.AfterFunc(ctx, func() {
 		conn.Close()
 	})
@@ -120,16 +174,24 @@ func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tun
 	if err != nil {
 		return nil, E.Cause(err, "write request")
 	}
+	if request.fastOpen {
+		if !stop() {
+			return nil, ctx.Err()
+		}
+		fallback := request.handshakeTimeout
+		if fallback <= 0 {
+			fallback = c.effectiveHandshakeTimeout()
+		}
+		remaining := fastOpenRemaining(ctx, request.handshakeDeadline, fallback)
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		return newHTTP1EarlyConn(conn, httpRequest, request.protocol, remaining), nil
+	}
 	reader := std_bufio.NewReader(conn)
-	response, err := http.ReadResponse(reader, httpRequest)
+	err = readUpgradeResponse(reader, httpRequest, request.protocol)
 	if err != nil {
-		return nil, E.Cause(err, "read response")
-	}
-	if response.StatusCode != http.StatusSwitchingProtocols {
-		return nil, statusError(response)
-	}
-	if !strings.EqualFold(response.Header.Get("Upgrade"), request.protocol) {
-		return nil, E.New("unexpected upgrade protocol: ", response.Header.Get("Upgrade"))
+		return nil, err
 	}
 	if !stop() {
 		return nil, ctx.Err()
@@ -146,23 +208,175 @@ func (c *Client) openTunnelHTTP1(ctx context.Context, conn net.Conn, request tun
 	return conn, nil
 }
 
-func (c *Client) openTunnelHTTP2(ctx context.Context, clientConn *http2ClientConn, request tunnelRequest) (net.Conn, error) {
-	requestURL := *request.url
-	requestURL.Scheme = "https"
-	requestURL.Host = c.authority()
-	httpRequest := &http.Request{
-		Method: http.MethodConnect,
-		URL:    &requestURL,
-		Host:   c.authority(),
-		Header: buildRequestHeader(c.headers, c.authorization, request.originAuthorization),
-	}
-	httpRequest.Header.Set(":protocol", request.protocol)
-	httpRequest.Header.Set("Capsule-Protocol", "?1")
-	streamConn, err := c.roundTripHTTP2(ctx, clientConn, httpRequest, request.destination)
+func readUpgradeResponse(reader *std_bufio.Reader, request *http.Request, protocol string) error {
+	response, err := http.ReadResponse(reader, request)
 	if err != nil {
-		return nil, err
+		return E.Cause(err, "read response")
 	}
-	return streamConn, nil
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		return statusError(response)
+	}
+	if !strings.EqualFold(response.Header.Get("Upgrade"), protocol) {
+		return E.New("unexpected upgrade protocol: ", response.Header.Get("Upgrade"))
+	}
+	return nil
+}
+
+// http1EarlyConn is returned before the upgrade response arrives.
+// Writes go out immediately; the response is verified asynchronously
+// under the handshake timeout and checked on the first read.
+type http1EarlyConn struct {
+	net.Conn
+	reader         *std_bufio.Reader
+	ready          chan struct{}
+	handshakeErr   error
+	handshakeState atomic.Int32
+	handshakeTimer *time.Timer
+	closeOnce      sync.Once
+	closeErr       error
+}
+
+func newHTTP1EarlyConn(conn net.Conn, request *http.Request, protocol string, timeout time.Duration) *http1EarlyConn {
+	earlyConn := &http1EarlyConn{
+		Conn:   conn,
+		reader: std_bufio.NewReader(conn),
+		ready:  make(chan struct{}),
+	}
+	earlyConn.handshakeTimer = time.AfterFunc(timeout, func() {
+		if earlyConn.handshakeState.CompareAndSwap(handshakePending, handshakeTimedOut) {
+			_ = earlyConn.closeConn()
+		}
+	})
+	go earlyConn.readResponse(request, protocol)
+	return earlyConn
+}
+
+func (c *http1EarlyConn) closeConn() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.Conn.Close()
+	})
+	return c.closeErr
+}
+
+func (c *http1EarlyConn) readResponse(request *http.Request, protocol string) {
+	defer close(c.ready)
+	err := readUpgradeResponse(c.reader, request, protocol)
+	c.handshakeTimer.Stop()
+	if err != nil {
+		switch c.handshakeState.Load() {
+		case handshakeTimedOut:
+			c.handshakeErr = context.DeadlineExceeded
+		case handshakeClosed:
+			c.handshakeErr = net.ErrClosed
+		default:
+			c.handshakeState.CompareAndSwap(handshakePending, handshakeFailed)
+			c.handshakeErr = err
+		}
+		_ = c.closeConn()
+		return
+	}
+	if !c.handshakeState.CompareAndSwap(handshakePending, handshakeSucceeded) {
+		if c.handshakeState.Load() == handshakeTimedOut {
+			c.handshakeErr = context.DeadlineExceeded
+		} else {
+			c.handshakeErr = net.ErrClosed
+		}
+		_ = c.closeConn()
+	}
+}
+
+func (c *http1EarlyConn) Read(p []byte) (int, error) {
+	<-c.ready
+	if c.handshakeErr != nil {
+		return 0, c.handshakeErr
+	}
+	return c.reader.Read(p)
+}
+
+func (c *http1EarlyConn) Close() error {
+	c.handshakeState.CompareAndSwap(handshakePending, handshakeClosed)
+	c.handshakeTimer.Stop()
+	return c.closeConn()
+}
+
+func (c *http1EarlyConn) SetDeadline(time.Time) error {
+	return os.ErrInvalid
+}
+
+func (c *http1EarlyConn) SetReadDeadline(time.Time) error {
+	return os.ErrInvalid
+}
+
+func (c *http1EarlyConn) NeedAdditionalReadDeadline() bool {
+	return true
+}
+
+func (c *Client) openTunnelHTTP2(ctx context.Context, request *ClientTunnelRequest) (net.Conn, net.Conn, error) {
+	warpMode := c.tunnelMode == TunnelModeCloudflareWARP
+	var header http.Header
+	if warpMode {
+		header = buildRequestHeader(c.headers, "", false)
+		for name := range header {
+			if strings.EqualFold(name, ":protocol") || strings.EqualFold(name, "Capsule-Protocol") {
+				delete(header, name)
+			}
+		}
+		header.Set("cf-connect-proto", request.protocol)
+		header.Set("pq-enabled", "false")
+	} else {
+		header = buildRequestHeader(c.headers, c.authorization, request.originAuthorization)
+	}
+	httpRequest := http2client.Request{
+		Method:    http.MethodConnect,
+		Authority: c.authority(),
+	}
+	if warpMode || request.http2PlainConnect {
+		httpRequest.Authority = parseAuthority(httpRequest.Authority, 443).String()
+	} else {
+		httpRequest.Scheme = "https"
+		httpRequest.Path = request.url.RequestURI()
+		httpRequest.Protocol = request.protocol
+		header.Set("Capsule-Protocol", "?1")
+	}
+	var err error
+	httpRequest.Header, err = http2client.NewHeader(header)
+	if err != nil {
+		return nil, nil, err
+	}
+	if request.fastOpen {
+		return c.openHTTP2FastOpen(ctx, httpRequest, request.handshakeDeadline, request.handshakeTimeout)
+	}
+	stream, fallback, err := c.openHTTP2(ctx, httpRequest)
+	if err != nil {
+		if warpMode {
+			return nil, nil, wrapWARPAuthError(err)
+		}
+		return nil, nil, err
+	}
+	if fallback != nil {
+		return nil, fallback, nil
+	}
+	if warpMode {
+		return &clientTunnelConn{StreamConn: stream, remoteAddr: c.server}, nil, nil
+	}
+	return stream, nil, nil
+}
+
+const warpAccessDeniedMessage = "WARP authentication rejected (tls: access denied): check that warp.private_key is enrolled for this Consumer/Zero Trust registration and tls.server_name matches"
+
+var errWARPAuthRejected = E.New(warpAccessDeniedMessage)
+
+func wrapWARPAuthError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if alertErr, ok := errors.AsType[stdTLS.AlertError](err); ok && alertErr == 49 {
+		return E.Cause1(errWARPAuthRejected, err)
+	}
+	if opErr, ok := errors.AsType[*net.OpError](err); ok && opErr.Op == "remote error" && opErr.Err != nil && strings.Contains(opErr.Err.Error(), "tls: access denied") {
+		return E.Cause1(errWARPAuthRejected, err)
+	}
+	return err
 }
 
 func (c *Client) authority() string {

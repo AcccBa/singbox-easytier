@@ -42,7 +42,7 @@ object DefaultNetworkListener {
     private sealed class NetworkMessage {
         class Start(
             val key: Any,
-            val listener: (Network?, LinkProperties?) -> Unit,
+            val listener: (Network?, LinkProperties?, NetworkCapabilities?) -> Unit,
         ) : NetworkMessage()
 
         class Get : NetworkMessage() {
@@ -51,9 +51,16 @@ object DefaultNetworkListener {
 
         class Stop(val key: Any) : NetworkMessage()
 
-        class Put(val network: Network) : NetworkMessage()
+        class Put(
+            val network: Network,
+            val initialLinkProperties: LinkProperties? = null,
+        ) : NetworkMessage()
 
-        class Update(val network: Network) : NetworkMessage()
+        class Update(
+            val network: Network,
+            val networkCapabilities: NetworkCapabilities,
+            val capabilitiesMask: Int,
+        ) : NetworkMessage()
 
         class LinkPropertiesChanged(
             val network: Network,
@@ -66,71 +73,64 @@ object DefaultNetworkListener {
     @OptIn(DelicateCoroutinesApi::class, ObsoleteCoroutinesApi::class)
     private val networkActor =
         GlobalScope.actor<NetworkMessage>(Dispatchers.Unconfined) {
-            val listeners = mutableMapOf<Any, (Network?, LinkProperties?) -> Unit>()
-            var network: Network? = null
-            var linkProperties: LinkProperties? = null
+            val state = DefaultNetworkListenerState<Network, LinkProperties, NetworkCapabilities>()
             val pendingRequests = arrayListOf<NetworkMessage.Get>()
             for (message in channel) {
                 when (message) {
                     is NetworkMessage.Start -> {
-                        if (listeners.isEmpty()) register()
-                        listeners[message.key] = message.listener
-                        if (network != null) message.listener(network, linkProperties)
+                        if (state.start(message.key, message.listener)) {
+                            register()
+                        }
                     }
 
                     is NetworkMessage.Get -> {
-                        check(listeners.isNotEmpty()) { "Getting network without any listeners is not supported" }
-                        if (network == null) {
+                        check(state.hasListeners) { "Getting network without any listeners is not supported" }
+                        val currentNetwork = state.network
+                        if (currentNetwork == null) {
                             pendingRequests += message
                         } else {
                             message.response.complete(
-                                network,
+                                currentNetwork,
                             )
                         }
                     }
 
                     is NetworkMessage.Stop -> {
-                        if (listeners.isNotEmpty() &&
-                            // was not empty
-                            listeners.remove(message.key) != null &&
-                            listeners.isEmpty()
-                        ) {
-                            network = null
-                            linkProperties = null
+                        if (state.stop(message.key)) {
                             unregister()
                         }
                     }
 
                     is NetworkMessage.Put -> {
-                        network = message.network
-                        linkProperties = null
-                        pendingRequests.forEach { it.response.complete(message.network) }
-                        pendingRequests.clear()
-                        listeners.values.forEach { it(network, null) }
+                        state.onAvailable(message.network, message.initialLinkProperties) {
+                            pendingRequests.forEach { it.response.complete(message.network) }
+                            pendingRequests.clear()
+                        }
                     }
 
-                    is NetworkMessage.Update ->
-                        if (network == message.network) {
-                            listeners.values.forEach { it(network, linkProperties) }
-                        }
+                    is NetworkMessage.Update -> {
+                        state.onCapabilitiesChanged(
+                            message.network,
+                            message.networkCapabilities,
+                            message.capabilitiesMask,
+                        )
+                    }
 
-                    is NetworkMessage.LinkPropertiesChanged ->
-                        if (network == message.network) {
-                            linkProperties = message.linkProperties
-                            listeners.values.forEach { it(network, linkProperties) }
-                        }
+                    is NetworkMessage.LinkPropertiesChanged -> {
+                        state.onLinkPropertiesChanged(message.network, message.linkProperties)
+                    }
 
-                    is NetworkMessage.Lost ->
-                        if (network == message.network) {
-                            network = null
-                            linkProperties = null
-                            listeners.values.forEach { it(null, null) }
-                        }
+                    is NetworkMessage.Lost -> {
+                        state.onLost(message.network)
+                    }
                 }
             }
         }
 
-    suspend fun start(key: Any, listener: (Network?, LinkProperties?) -> Unit) {
+    suspend fun start(
+        key: Any,
+        listener: (Network?, LinkProperties?, NetworkCapabilities?) -> Unit,
+    ) {
         networkActor.send(NetworkMessage.Start(key, listener))
     }
 
@@ -154,12 +154,22 @@ object DefaultNetworkListener {
     // probe the new interface with retries and must never reach the main thread.
     private object Callback : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = runBlocking {
-            networkActor.send(NetworkMessage.Put(network))
+            val initialLinkProperties =
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    Application.connectivity.getLinkProperties(network)
+                } else {
+                    null
+                }
+            networkActor.send(NetworkMessage.Put(network, initialLinkProperties))
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            // it's a good idea to refresh capabilities
-            runBlocking { networkActor.send(NetworkMessage.Update(network)) }
+            val capabilitiesMask = capabilityMask(networkCapabilities)
+            runBlocking {
+                networkActor.send(
+                    NetworkMessage.Update(network, networkCapabilities, capabilitiesMask),
+                )
+            }
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = runBlocking {
@@ -236,6 +246,14 @@ object DefaultNetworkListener {
                 }
         }
     }
+
+    private fun capabilityMask(networkCapabilities: NetworkCapabilities): Int = DefaultNetworkCapabilityFlags.maskOf(
+        hasWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+        hasCellular = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR),
+        hasEthernet = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+        hasInternet = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+        isMetered = !networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+    )
 
     private fun unregister() {
         runCatching {

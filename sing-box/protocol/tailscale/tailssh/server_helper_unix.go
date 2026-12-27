@@ -7,10 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 
 	gliderssh "github.com/sagernet/gliderssh"
 	"github.com/sagernet/sing-box/adapter"
+	C "github.com/sagernet/sing-box/constant"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 func isPrivilegedUser() bool {
@@ -21,10 +24,21 @@ func requestedUserMatchesProcess(localUser *adapter.PlatformUser) (bool, error) 
 	return localUser.Uid == os.Getuid() && localUser.Gid == os.Getgid(), nil
 }
 
-// verifyShellIdentity is a no-op on Unix: spawned shells and sftp-server drop to the
-// requested user via setCredential, so the child already runs as that user.
-func verifyShellIdentity(_ adapter.PlatformInterface, _ *adapter.PlatformUser) error {
-	return nil
+func verifyShellIdentity(platformInterface adapter.PlatformInterface, localUser *adapter.PlatformUser) error {
+	if platformInterface != nil && platformInterface.UsePlatformShell() {
+		return nil
+	}
+	match, err := requestedUserMatchesProcess(localUser)
+	if err != nil {
+		return err
+	}
+	if match {
+		return nil
+	}
+	if !isPrivilegedUser() {
+		return E.New("switching to local user ", localUser.Username, " requires sing-box to run as root")
+	}
+	return checkSwitchUserPrivilege(localUser)
 }
 
 func systemHostKeyPath() string {
@@ -32,6 +46,9 @@ func systemHostKeyPath() string {
 }
 
 func defaultPathEnv(_ adapter.PlatformInterface) string {
+	if C.IsAndroid {
+		return "/system/bin:/system/xbin:/vendor/bin"
+	}
 	return "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 }
 
@@ -39,28 +56,40 @@ func userSocketDirectories(localUser *adapter.PlatformUser) []string {
 	return gliderssh.UserSocketDirectories(localUser.HomeDir, strconv.Itoa(localUser.Uid))
 }
 
+type agentListener struct {
+	net.Listener
+}
+
+func (l *agentListener) Close() error {
+	err := l.Listener.Close()
+	agentDir := filepath.Dir(l.Addr().String())
+	if filepath.Dir(agentDir) == filepath.Clean(os.TempDir()) && strings.HasPrefix(filepath.Base(agentDir), "auth-agent") {
+		os.RemoveAll(agentDir)
+	}
+	return err
+}
+
 func newAgentListener(localUser *adapter.PlatformUser) (net.Listener, error) {
-	listener, err := gliderssh.NewAgentListener()
+	gliderListener, err := gliderssh.NewAgentListener()
 	if err != nil {
 		return nil, err
 	}
+	listener := &agentListener{Listener: gliderListener}
 	socketPath := listener.Addr().String()
 	if localUser.Uid < 0 || localUser.Uid == os.Getuid() {
 		return listener, nil
-	}
-	err = os.Chown(socketPath, localUser.Uid, localUser.Gid)
-	if err != nil {
-		listener.Close()
-		return nil, err
 	}
 	err = os.Chmod(socketPath, 0o600)
 	if err != nil {
 		listener.Close()
 		return nil, err
 	}
-	// Make the MkdirTemp parent traversable so the dropped-privilege child can
-	// reach the socket.
-	err = os.Chmod(filepath.Dir(socketPath), 0o755)
+	err = os.Chown(socketPath, localUser.Uid, localUser.Gid)
+	if err != nil {
+		listener.Close()
+		return nil, err
+	}
+	err = os.Chown(filepath.Dir(socketPath), localUser.Uid, localUser.Gid)
 	if err != nil {
 		listener.Close()
 		return nil, err
@@ -68,12 +97,39 @@ func newAgentListener(localUser *adapter.PlatformUser) (net.Listener, error) {
 	return listener, nil
 }
 
+func chownUserSocket(listener net.Listener, localUser *adapter.PlatformUser) error {
+	if localUser.Uid < 0 || localUser.Uid == os.Getuid() {
+		return nil
+	}
+	return os.Lchown(listener.Addr().String(), localUser.Uid, localUser.Gid)
+}
+
+func privilegedPortRestricted(account systemUser) bool {
+	return !account.IsRoot()
+}
+
 func platformEnvironment(_ *adapter.PlatformUser) []string {
-	return nil
+	if !C.IsAndroid {
+		return nil
+	}
+	environment := []string{"TMPDIR=/data/local/tmp"}
+	for _, name := range []string{
+		"ANDROID_ASSETS", "ANDROID_DATA", "ANDROID_ROOT", "ANDROID_STORAGE",
+		"EXTERNAL_STORAGE", "ASEC_MOUNTPOINT", "LOOP_MOUNTPOINT",
+		"ANDROID_RUNTIME_ROOT", "ANDROID_ART_ROOT",
+		"ANDROID_I18N_ROOT", "ANDROID_TZDATA_ROOT",
+		"BOOTCLASSPATH", "DEX2OATBOOTCLASSPATH", "SYSTEMSERVERCLASSPATH",
+	} {
+		value, loaded := os.LookupEnv(name)
+		if loaded {
+			environment = append(environment, name+"="+value)
+		}
+	}
+	return environment
 }
 
 func sftpCommand(sftpPath, _ string) string {
-	return sftpPath + " 2>/dev/null"
+	return sftpPath
 }
 
 func sshSignalToSyscall(sig gliderssh.Signal) int {
