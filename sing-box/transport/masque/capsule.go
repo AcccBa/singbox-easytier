@@ -21,6 +21,17 @@ type AssignedAddress struct {
 	Prefix    netip.Prefix
 }
 
+func rejectedAddress(requestID uint64, is6 bool) AssignedAddress {
+	unspecified := netip.IPv4Unspecified()
+	if is6 {
+		unspecified = netip.IPv6Unspecified()
+	}
+	return AssignedAddress{
+		RequestID: requestID,
+		Prefix:    netip.PrefixFrom(unspecified, unspecified.BitLen()),
+	}
+}
+
 type AddressRange struct {
 	Start    netip.Addr
 	End      netip.Addr
@@ -108,6 +119,26 @@ func parseRoutes(payload []byte) ([]AddressRange, error) {
 		routes = append(routes, route)
 	}
 	return routes, nil
+}
+
+func intersectRoutes(routes []AddressRange, allowedRoutes []AddressRange) []AddressRange {
+	var intersection []AddressRange
+	for _, route := range routes {
+		for _, allowedRoute := range allowedRoutes {
+			start := route.Start
+			if start.Less(allowedRoute.Start) {
+				start = allowedRoute.Start
+			}
+			end := route.End
+			if allowedRoute.End.Less(end) {
+				end = allowedRoute.End
+			}
+			if start.Compare(end) <= 0 {
+				intersection = append(intersection, AddressRange{Start: start, End: end, Protocol: route.Protocol})
+			}
+		}
+	}
+	return intersection
 }
 
 func appendAddress(payload []byte, address netip.Addr) []byte {

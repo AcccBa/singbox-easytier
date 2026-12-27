@@ -24,9 +24,13 @@ import (
 const defaultExternalUIDownloadURL = "https://github.com/MetaCubeX/Yacd-meta/archive/gh-pages.zip"
 
 func (s *Server) checkAndDownloadExternalUI(update bool) error {
+	return s.checkAndDownloadExternalUIContext(s.ctx, update)
+}
+
+func (s *Server) checkAndDownloadExternalUIContext(ctx context.Context, update bool) error {
 	s.updateAccess.Lock()
 	defer s.updateAccess.Unlock()
-	if err := s.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if s.externalUI == "" {
@@ -47,7 +51,7 @@ func (s *Server) checkAndDownloadExternalUI(update bool) error {
 		if len(entries) == 0 && s.lastEtag != "" {
 			s.lastEtag = ""
 		}
-		err = s.downloadExternalUI()
+		err = s.downloadExternalUIContext(ctx)
 		if err != nil {
 			s.logger.Error("download external UI error: ", err)
 			return err
@@ -57,6 +61,10 @@ func (s *Server) checkAndDownloadExternalUI(update bool) error {
 }
 
 func (s *Server) downloadExternalUI() error {
+	return s.downloadExternalUIContext(s.ctx)
+}
+
+func (s *Server) downloadExternalUIContext(ctx context.Context) error {
 	transport := s.externalUITransport
 	if transport == nil {
 		var err error
@@ -75,7 +83,7 @@ func (s *Server) downloadExternalUI() error {
 	if s.lastEtag != "" {
 		request.Header.Set("If-None-Match", s.lastEtag)
 	}
-	response, err := httpClient.Do(request.WithContext(interrupt.ContextWithIsResourceDownload(s.ctx)))
+	response, err := httpClient.Do(request.WithContext(interrupt.ContextWithIsResourceDownload(ctx, true)))
 	if err != nil {
 		return err
 	}
@@ -160,7 +168,7 @@ func (s *Server) resolveExternalUITransport() (adapter.HTTPTransport, error) {
 		deprecated.Report(s.ctx, deprecated.OptionLegacyClashAPIExternalUIDownloadDetour)
 		return httpClientManager.ResolveTransport(s.ctx, contextLogger, option.HTTPClientOptions{
 			DialerOptions: option.DialerOptions{
-				Detour: s.externalUIDownloadDetour, //nolint:staticcheck
+				Detour: option.OutboundReference{Tag: s.externalUIDownloadDetour}, //nolint:staticcheck
 			},
 			DisableEmptyDirectCheck: true,
 		})
@@ -197,18 +205,15 @@ func (s *Server) downloadZIP(body io.Reader, output string) error {
 		if trimDir {
 			pathElements = pathElements[1:]
 		}
-		if !filepath.IsLocal(filepath.Join(pathElements...)) {
-			return E.New("invalid external UI archive path: ", file.Name)
+		relativePath := filepath.Join(pathElements...)
+		if !filepath.IsLocal(relativePath) {
+			return E.New("invalid external UI archive entry: ", file.Name)
 		}
-		saveDirectory := output
-		if len(pathElements) > 1 {
-			saveDirectory = filepath.Join(saveDirectory, filepath.Join(pathElements[:len(pathElements)-1]...))
-		}
-		err = filemanager.MkdirAll(s.ctx, saveDirectory, 0o755)
+		savePath := filepath.Join(output, relativePath)
+		err = filemanager.MkdirAll(s.ctx, filepath.Dir(savePath), 0o755)
 		if err != nil {
 			return err
 		}
-		savePath := filepath.Join(saveDirectory, pathElements[len(pathElements)-1])
 		err = downloadZIPEntry(s.ctx, file, savePath)
 		if err != nil {
 			return err
@@ -247,5 +252,5 @@ func zipIsInSingleDirectory(files []*zip.File) bool {
 			return false
 		}
 	}
-	return true
+	return singleDirectory != ""
 }

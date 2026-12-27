@@ -97,6 +97,22 @@ func StringToType[T any](str string) T {
 	return value
 }
 
+func parseLinkALPN(value string) []string {
+	var protocols []string
+	for protocol := range strings.SplitSeq(value, ",") {
+		protocol = strings.TrimSpace(protocol)
+		if protocol != "" {
+			protocols = append(protocols, protocol)
+		}
+	}
+	return protocols
+}
+
+func isSupportedVLESSEncryption(value string) bool {
+	value = strings.TrimSpace(value)
+	return value == "" || strings.EqualFold(value, "none")
+}
+
 func shadowsocksPluginName(plugin string) string {
 	if before, _, ok := strings.Cut(plugin, ";"); ok {
 		return before
@@ -251,7 +267,7 @@ func parseTuicLink(link string) (option.Outbound, error) {
 			options.Heartbeat = StringToType[badoption.Duration](value)
 		case "sni":
 			TLSOptions.ServerName = value
-		case "insecure", "skip-cert-verify", "allow_insecure":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
@@ -264,7 +280,7 @@ func parseTuicLink(link string) (option.Outbound, error) {
 				options.TCPFastOpen = true
 			}
 		case "alpn":
-			TLSOptions.ALPN = strings.Split(value, ",")
+			TLSOptions.ALPN = parseLinkALPN(value)
 		}
 	}
 	if options.UDPOverStream {
@@ -354,10 +370,12 @@ func parseVMessLink(link string) (option.Outbound, error) {
 			if value == "1" || value == "true" || value == "tls" {
 				TLSOptions.Enabled = true
 			}
-		case "insecure", "skip-cert-verify":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
+		case "alpn":
+			TLSOptions.ALPN = parseLinkALPN(value)
 		case "fp":
 			TLSOptions.UTLS.Enabled = true
 			TLSOptions.UTLS.Fingerprint = value
@@ -459,8 +477,17 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 	options.Server = linkURL.Hostname()
 	TLSOptions.ServerName = linkURL.Hostname()
 	options.ServerPort = StringToType[uint16](linkURL.Port())
+	query, err := url.ParseQuery(linkURL.RawQuery)
+	if err != nil {
+		return option.Outbound{}, E.New("invalid VLESS query")
+	}
+	for _, encryption := range query["encryption"] {
+		if !isSupportedVLESSEncryption(encryption) {
+			return option.Outbound{}, E.New("unsupported VLESS encryption")
+		}
+	}
 	proxy := map[string]string{}
-	for key, values := range linkURL.Query() {
+	for key, values := range query {
 		value := values[0]
 		switch key {
 		case "key", "alpn", "seed", "path", "host":
@@ -508,14 +535,14 @@ func parseVLESSLink(link string) (option.Outbound, error) {
 				TLSOptions.Enabled = true
 				TLSOptions.Reality.Enabled = true
 			}
-		case "insecure", "skip-cert-verify":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
 		case "serviceName", "sni", "peer":
 			TLSOptions.ServerName = value
 		case "alpn":
-			TLSOptions.ALPN = strings.Split(value, ",")
+			TLSOptions.ALPN = parseLinkALPN(value)
 		case "fp":
 			TLSOptions.UTLS.Enabled = true
 			TLSOptions.UTLS.Fingerprint = value
@@ -581,14 +608,14 @@ func parseTrojanLink(link string) (option.Outbound, error) {
 	}
 	for key, value := range proxy {
 		switch key {
-		case "insecure", "allowInsecure", "skip-cert-verify":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
 		case "serviceName", "sni", "peer":
 			TLSOptions.ServerName = value
 		case "alpn":
-			TLSOptions.ALPN = strings.Split(value, ",")
+			TLSOptions.ALPN = parseLinkALPN(value)
 		case "fp":
 			TLSOptions.UTLS.Enabled = true
 			TLSOptions.UTLS.Fingerprint = value
@@ -655,7 +682,7 @@ func parseHysteriaLink(link string) (option.Outbound, error) {
 		case "peer", "sni":
 			TLSOptions.ServerName = value
 		case "alpn":
-			TLSOptions.ALPN = strings.Split(value, ",")
+			TLSOptions.ALPN = parseLinkALPN(value)
 		case "ca":
 			TLSOptions.CertificatePath = value
 		case "ca_str":
@@ -672,7 +699,7 @@ func parseHysteriaLink(link string) (option.Outbound, error) {
 			options.DownMbps, _ = strconv.Atoi(value)
 		case "obfs", "obfsParam":
 			options.Obfs = value
-		case "insecure", "skip-cert-verify":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
@@ -707,8 +734,11 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 	options.ServerPort = uint16(443)
 	options.Server = linkURL.Hostname()
 	TLSOptions.ServerName = linkURL.Hostname()
-	if linkURL.User != nil {
-		options.Password = linkURL.User.Username()
+	if user := linkURL.User; user != nil {
+		options.Password = user.Username()
+		if password, hasPassword := user.Password(); hasPassword {
+			options.Password += ":" + password
+		}
 	}
 	if linkURL.Port() != "" {
 		options.ServerPort = StringToType[uint16](linkURL.Port())
@@ -731,9 +761,15 @@ func parseHysteria2Link(link string) (option.Outbound, error) {
 			Obfs.Password = value
 		case "sni":
 			TLSOptions.ServerName = value
+		case "disable_sni":
+			if value == "1" || value == "true" {
+				TLSOptions.DisableSNI = true
+			}
+		case "alpn":
+			TLSOptions.ALPN = parseLinkALPN(value)
 		case "pinSHA256":
 			TLSOptions.CertificatePinSHA256 = value
-		case "insecure", "skip-cert-verify":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
@@ -774,14 +810,14 @@ func parseAnyTLSLink(link string) (option.Outbound, error) {
 	}
 	for key, value := range proxy {
 		switch key {
-		case "insecure":
+		case "insecure", "allowInsecure", "allow_insecure", "skip-cert-verify":
 			if value == "1" || value == "true" {
 				TLSOptions.Insecure = true
 			}
 		case "sni":
 			TLSOptions.ServerName = value
 		case "alpn":
-			TLSOptions.ALPN = strings.Split(value, ",")
+			TLSOptions.ALPN = parseLinkALPN(value)
 		case "fp":
 			TLSOptions.UTLS.Enabled = true
 			TLSOptions.UTLS.Fingerprint = value

@@ -59,7 +59,7 @@ type ClashAPIOptions struct {
 	// Deprecated: migrated to global cache file
 	StoreFakeIP bool `json:"store_fakeip,omitempty" schema:"omit"`
 	// Deprecated: use external_ui_http_client instead
-	ExternalUIDownloadDetour string `json:"external_ui_download_detour,omitempty" reference:"outbound" schema:"omit"`
+	ExternalUIDownloadDetour OutboundReference `json:"external_ui_download_detour,omitzero" schema:"omit"`
 }
 
 type V2RayAPIOptions struct {

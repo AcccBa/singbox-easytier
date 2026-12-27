@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -34,7 +35,7 @@ func newRouteLoadBalance(t *testing.T, strategy string) *group.LoadBalance {
 	ctx := service.ContextWith[adapter.OutboundManager](context.Background(), manager)
 	ctx = service.ContextWithPtr(ctx, history)
 	outbound, err := group.NewLoadBalance(ctx, nil, logger.NOP(), "balance", option.LoadBalanceOutboundOptions{
-		GroupCommonOption: option.GroupCommonOption{Outbounds: []string{"first", "second"}}, Strategy: strategy,
+		GroupCommonOption: option.GroupCommonOption{Outbounds: []option.OutboundReference{{Tag: "first"}, {Tag: "second"}}}, Strategy: strategy,
 	})
 	require.NoError(t, err)
 	balance := outbound.(*group.LoadBalance)
@@ -53,7 +54,7 @@ func TestResolveLoadBalanceChainAndTrackerSnapshot(t *testing.T) {
 			metadata.Network = network
 			require.Nil(t, balance.Selected(network))
 			require.Equal(t, "balance", group.RealTag(outer, network))
-			chain, err := resolveOutbound(outer, network, &metadata)
+			chain, err := resolveOutbound(outer, &metadata)
 			require.NoError(t, err)
 			require.Len(t, chain, 3)
 			require.Equal(t, "first", chain[2].Tag())
@@ -69,7 +70,7 @@ func TestResolveLoadBalanceChainAndTrackerSnapshot(t *testing.T) {
 			snapshot := traffic.Connections()[0]
 			require.Equal(t, []string{"first", "balance", "outer"}, snapshot.Chain)
 			require.Equal(t, "first", snapshot.Outbound)
-			nextChain, err := resolveOutbound(outer, network, &metadata)
+			nextChain, err := resolveOutbound(outer, &metadata)
 			require.NoError(t, err)
 			require.Equal(t, "second", nextChain[2].Tag())
 			require.Equal(t, []string{"first", "balance", "outer"}, snapshot.Chain)
@@ -83,7 +84,7 @@ func TestResolveLoadBalanceChainAndTrackerSnapshot(t *testing.T) {
 			outer.interrupts.group.Interrupt(true)
 			require.Equal(t, 1, packet.closes)
 			require.Equal(t, 1, completions)
-			host, found := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+			host, found := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 			require.True(t, found)
 			require.Equal(t, metadata.SniffHost, host)
 		})
@@ -94,16 +95,39 @@ func TestResolveLoadBalanceStableStrategies(t *testing.T) {
 	for _, strategy := range []string{group.StrategyConsistentHashing, group.StrategyStickySessions} {
 		t.Run(strategy, func(t *testing.T) {
 			balance := newRouteLoadBalance(t, strategy)
-			metadata := adapter.InboundContext{Source: M.ParseSocksaddr("192.0.2.1:10000"), Destination: M.ParseSocksaddr("www.example.com:443")}
-			first, err := resolveOutbound(balance, N.NetworkTCP, &metadata)
+			metadata := adapter.InboundContext{Network: N.NetworkTCP, Source: M.ParseSocksaddr("192.0.2.1:10000"), Destination: M.ParseSocksaddr("www.example.com:443")}
+			first, err := resolveOutbound(balance, &metadata)
 			require.NoError(t, err)
 			for range 10 {
-				next, err := resolveOutbound(balance, N.NetworkTCP, &metadata)
+				next, err := resolveOutbound(balance, &metadata)
 				require.NoError(t, err)
 				require.Same(t, first[1], next[1])
 			}
-			require.Empty(t, metadata.Network, "selection must not change the caller's metadata")
 		})
+	}
+}
+
+func TestResolveLoadBalanceIgnoresRouteOnlyTemporaryAddresses(t *testing.T) {
+	balance := newRouteLoadBalance(t, group.StrategyConsistentHashing)
+	baseMeta := adapter.InboundContext{
+		Network:     N.NetworkTCP,
+		Source:      M.ParseSocksaddr("192.0.2.1:10000"),
+		Destination: M.ParseSocksaddr("intranet:443"),
+	}
+	baseChain, err := resolveOutbound(balance, &baseMeta)
+	require.NoError(t, err)
+
+	for _, addr := range []string{"198.51.100.1", "198.51.100.2", "203.0.113.9", "2001:db8::1"} {
+		meta := adapter.InboundContext{
+			Network:     N.NetworkTCP,
+			Source:      M.ParseSocksaddr("192.0.2.1:10000"),
+			Destination: M.ParseSocksaddr("intranet:443"),
+		}
+		applyResolvedAddresses(&meta, []netip.Addr{netip.MustParseAddr(addr)}, true)
+		chain, err := resolveOutbound(balance, &meta)
+		require.NoError(t, err)
+		require.Same(t, baseChain[len(baseChain)-1], chain[len(chain)-1])
+		require.Empty(t, meta.DestinationAddresses)
 	}
 }
 
@@ -127,7 +151,7 @@ func (failureDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn,
 func TestResolvedChainNotifiesDialFailure(t *testing.T) {
 	listener := new(failureListenerGroup)
 	metadata := adapter.InboundContext{Destination: M.ParseSocksaddr("example.com:443"), OutboundChain: []adapter.Outbound{listener}}
-	manager := NewConnectionManager(logger.NOP())
+	manager := NewConnectionManager(context.Background(), logger.NOP())
 	conn, peer := net.Pipe()
 	defer peer.Close()
 	manager.NewConnection(context.Background(), failureDialer{}, conn, metadata, nil)
@@ -137,4 +161,26 @@ func TestResolvedChainNotifiesDialFailure(t *testing.T) {
 	metadata.UDPConnect = true
 	manager.NewPacketConnection(context.Background(), failureDialer{}, &quicClosePacketConn{}, metadata, nil)
 	require.Equal(t, 3, listener.calls)
+}
+
+func TestPreMatchDomainFallbackDoesNotConsumeRoundRobinSlot(t *testing.T) {
+	balance := newRouteLoadBalance(t, group.StrategyRoundRobin)
+	router := &Router{
+		logger:   logger.NOP(),
+		outbound: &testL3OutboundManager{defaultOutbound: balance},
+	}
+	// Domain destination without FakeIP or DestOverride must fall back to L4
+	// without advancing round-robin position during L3 pre-match.
+	for _, expected := range []string{"first", "second", "first", "second"} {
+		metadata := &adapter.InboundContext{
+			Network:     N.NetworkTCP,
+			Source:      M.ParseSocksaddr("192.0.2.1:10000"),
+			Destination: M.ParseSocksaddr("example.com:443"),
+		}
+		pre := router.preMatchFlow(context.Background(), metadata, M.ParseSocksaddr("203.0.113.1:443"), nil, "")
+		require.Equal(t, adapter.PreMatchContinue, pre.Action)
+		chain, err := resolveOutbound(balance, metadata)
+		require.NoError(t, err)
+		require.Equal(t, expected, chain[len(chain)-1].Tag())
+	}
 }

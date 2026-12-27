@@ -7,11 +7,11 @@ import (
 	"io"
 	"net"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	snell "github.com/sagernet/sing-snell"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/bufio"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 )
@@ -44,17 +44,18 @@ func TestConnectionCopySnellErrorLevel(t *testing.T) {
 			t.Run(testCase.name+"/"+direction, func(t *testing.T) {
 				t.Parallel()
 				log := &snellErrorTestLogger{}
-				manager := NewConnectionManager(log)
+				manager := NewConnectionManager(context.Background(), log)
 				source := &snellErrorTestConn{readErr: testCase.err}
 				destination := &snellErrorTestConn{}
-				var done atomic.Bool
-				done.Store(true)
 				called := false
 				var closeErr error
-				manager.connectionCopy(context.Background(), source, destination, direction == "download", &done, func(err error) {
+				isDownload := direction == "download"
+				relay := bufio.NewConnRelay(source, destination, func(err error) {
 					called = true
 					closeErr = err
 				})
+				manager.connectionCopy(context.Background(), source, destination, isDownload, relay)
+				_ = relay.Finish(!isDownload, nil)
 				if log.count != 1 || log.level != testCase.level {
 					t.Fatalf("level = %q, want %q; message = %q", log.level, testCase.level, log.message)
 				}

@@ -86,8 +86,7 @@ type OverrideOptions struct {
 func (s *StartedService) newInstance(ctx context.Context, profileContent string, overrideOptions *OverrideOptions, reloading bool) (*Instance, error) {
 	selectedLocale := locale.FromContext(ctx)
 	ctx, _ = locale.ContextWithLocale(s.ctx, selectedLocale.Locale)
-	ctx = service.ExtendContext(ctx)
-	service.MustRegister[deprecated.Manager](ctx, new(deprecatedManager))
+	ctx = deprecated.ContextWithCollector(service.ExtendContext(ctx))
 	ctx, cancel := context.WithCancel(ctx)
 	options, err := parseConfig(ctx, profileContent)
 	if err != nil {
@@ -118,6 +117,8 @@ func (s *StartedService) newInstance(ctx context.Context, profileContent string,
 			})
 		}
 	}
+	s.leakCheck.Configuration = options.RawMessage
+	ctx = service.ContextWithPtr(ctx, s.leakCheck)
 	ctx = urltest.ContextWithUnifiedDelay(ctx, options.Experimental != nil && options.Experimental.URLTestUnifiedDelay)
 	urlTestHistoryStorage := urltest.NewHistoryStorage()
 	ctx = service.ContextWithPtr(ctx, urlTestHistoryStorage)
@@ -146,7 +147,7 @@ func (s *StartedService) newInstance(ctx context.Context, profileContent string,
 	i.inboundManager = service.FromContext[adapter.InboundManager](ctx)
 	i.endpointManager = service.FromContext[adapter.EndpointManager](ctx)
 	i.logFactory = boxInstance.LogFactory()
-	log.SetStdLogger(boxInstance.LogFactory().Logger())
+	s.updateDefaultLogLevel(i.logFactory.Level())
 	return i, nil
 }
 
@@ -198,6 +199,10 @@ func (i *Instance) registerPowerReport(ctx context.Context, reloading bool) {
 			recorder.RecordPauseEvent(event)
 		}
 	})
+}
+
+func (i *Instance) Context() context.Context {
+	return i.ctx
 }
 
 func (i *Instance) Box() *box.Box {

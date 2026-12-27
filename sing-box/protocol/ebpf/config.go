@@ -28,28 +28,72 @@ func normalizeEnablement(localOption, sharedOption *bool) (bool, bool, error) {
 	return true, false, nil
 }
 
-type normalizedDataPlanes struct {
-	localEnabled    bool
-	localDataPlane  string
-	cgroupPath      string
-	sharedEnabled   bool
-	sharedDataPlane string
+type dataPlaneKind uint8
+
+const (
+	dataPlaneDisabled dataPlaneKind = iota
+	dataPlaneCgroup
+	dataPlaneSocketAssign
+	dataPlanePacketRewrite
+)
+
+func (p dataPlaneKind) String() string {
+	switch p {
+	case dataPlaneCgroup:
+		return localDataPlaneCgroup
+	case dataPlaneSocketAssign:
+		return localDataPlaneSocketAssign
+	case dataPlanePacketRewrite:
+		return sharedDataPlanePacketRewrite
+	default:
+		return "off"
+	}
 }
 
-func normalizeDataPlanes(options option.EBPFInboundOptions) (normalizedDataPlanes, error) {
+type dataPlanePlan struct {
+	local      dataPlaneKind
+	shared     dataPlaneKind
+	cgroupPath string
+}
+
+func (p dataPlanePlan) localEnabled() bool  { return p.local != dataPlaneDisabled }
+func (p dataPlanePlan) sharedEnabled() bool { return p.shared != dataPlaneDisabled }
+
+func newDataPlanePlan(localEnabled bool, local string, sharedEnabled bool, shared string) dataPlanePlan {
+	plan := dataPlanePlan{}
+	if localEnabled {
+		if local == localDataPlaneCgroup {
+			plan.local = dataPlaneCgroup
+		} else {
+			plan.local = dataPlaneSocketAssign
+		}
+	}
+	if sharedEnabled {
+		if shared == sharedDataPlanePacketRewrite {
+			plan.shared = dataPlanePacketRewrite
+		} else {
+			plan.shared = dataPlaneSocketAssign
+		}
+	}
+	return plan
+}
+
+func normalizeDataPlanes(options option.EBPFInboundOptions) (dataPlanePlan, error) {
 	localEnabled, sharedEnabled, err := normalizeEnablement(options.Local.Enabled, options.Shared.Enabled)
 	if err != nil {
-		return normalizedDataPlanes{}, err
+		return dataPlanePlan{}, err
 	}
 	localDataPlane, cgroupPath, err := normalizeLocalDataPlane(options.Local)
 	if err != nil {
-		return normalizedDataPlanes{}, err
+		return dataPlanePlan{}, err
 	}
 	sharedDataPlane, err := normalizeSharedDataPlane(options.Shared)
 	if err != nil {
-		return normalizedDataPlanes{}, err
+		return dataPlanePlan{}, err
 	}
-	return normalizedDataPlanes{localEnabled: localEnabled, localDataPlane: localDataPlane, cgroupPath: cgroupPath, sharedEnabled: sharedEnabled, sharedDataPlane: sharedDataPlane}, nil
+	plan := newDataPlanePlan(localEnabled, localDataPlane, sharedEnabled, sharedDataPlane)
+	plan.cgroupPath = cgroupPath
+	return plan, nil
 }
 
 func normalizeSharedDataPlane(options option.EBPFSharedOptions) (string, error) {
@@ -64,8 +108,8 @@ func normalizeSharedDataPlane(options option.EBPFSharedOptions) (string, error) 
 }
 
 const (
-	localDataPlaneTC     = "tc"
-	localDataPlaneCgroup = "cgroup"
+	localDataPlaneSocketAssign = "socket_assign"
+	localDataPlaneCgroup       = "cgroup"
 )
 
 func normalizeLocalDataPlane(options option.EBPFLocalOptions) (string, string, error) {
@@ -73,7 +117,7 @@ func normalizeLocalDataPlane(options option.EBPFLocalOptions) (string, string, e
 	if dataPlane == "" {
 		dataPlane = localDataPlaneCgroup
 	}
-	if dataPlane != localDataPlaneTC && dataPlane != localDataPlaneCgroup {
+	if dataPlane != localDataPlaneSocketAssign && dataPlane != localDataPlaneCgroup {
 		return "", "", E.New("unknown local.data_plane: ", dataPlane)
 	}
 	if dataPlane != localDataPlaneCgroup && options.CgroupPath != "" {
@@ -98,6 +142,12 @@ func validateLocalOptions(enabled bool, options option.EBPFLocalOptions) error {
 	if options.CgroupPath != "" {
 		return E.New("local.cgroup_path requires local interception")
 	}
+	if options.NetnsFilter != nil && *options.NetnsFilter {
+		return E.New("local.netns_filter requires local interception")
+	}
+	if len(options.BypassMark) > 0 {
+		return E.New("local.bypass_mark requires local interception")
+	}
 	if options.DNSMode != "" {
 		return E.New("local.dns_mode requires local interception")
 	}
@@ -114,6 +164,7 @@ func validateLocalOptions(enabled bool, options option.EBPFLocalOptions) error {
 		len(options.ExcludeUID) > 0 || len(options.ExcludeUIDRange) > 0 ||
 		len(options.IncludeAndroidUser) > 0 || len(options.IncludePackage) > 0 ||
 		len(options.ExcludePackage) > 0 || len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 ||
+		len(options.BypassMark) > 0 ||
 		len(options.BypassRuleSet) > 0 {
 		return E.New("local options require local interception")
 	}
@@ -168,7 +219,7 @@ func normalizeFakeIPICMP(mode string) (bool, error) {
 // configuration that can never do anything, is what "确认某种模式无法安全支持时，
 // 应在显式开启时返回配置或能力错误" asks for.
 //
-// Every path with a TC attachment can host the responder: local.data_plane=tc
+// Every path with a TC attachment can host the responder: local.data_plane=socket_assign
 // and shared.data_plane=socket_assign both attach through commonEBPF.TCBackend,
 // while shared.data_plane=packet_rewrite attaches through
 // commonEBPF.SharedPacketRewriteBackend. Both library backends receive the
@@ -189,7 +240,7 @@ func validateFakeIPICMP(
 	if !fakeIPIPv4.IsValid() && !fakeIPIPv6.IsValid() {
 		return E.New("fakeip_icmp=reply requires a FakeIP range to be configured (dns fakeip transport)")
 	}
-	hasLocalTC := localEnabled && localDataPlane == localDataPlaneTC
+	hasLocalTC := localEnabled && localDataPlane == localDataPlaneSocketAssign
 	hasSharedAttachment := sharedEnabled && (sharedDataPlane == sharedDataPlaneSocketAssign || sharedDataPlane == sharedDataPlanePacketRewrite)
 	if hasLocalTC || hasSharedAttachment {
 		return nil
@@ -197,10 +248,10 @@ func validateFakeIPICMP(
 	if localEnabled && localDataPlane == localDataPlaneCgroup && !sharedEnabled {
 		return E.New(
 			"fakeip_icmp=reply is not supported with local.data_plane=cgroup and no shared interception enabled: ",
-			"cgroup's connect()/sendmsg() hooks cannot see or answer ICMP; switch to local.data_plane=tc, or enable shared interception",
+			"cgroup's connect()/sendmsg() hooks cannot see or answer ICMP; switch to local.data_plane=socket_assign, or enable shared interception",
 		)
 	}
-	return E.New("fakeip_icmp=reply requires local.data_plane=tc or shared interception (either shared.data_plane) to be enabled")
+	return E.New("fakeip_icmp=reply requires local.data_plane=socket_assign or shared interception (either shared.data_plane) to be enabled")
 }
 
 func normalizeDNSMode(mode string) (string, error) {
@@ -254,12 +305,48 @@ func validateSharedOptions(enabled bool, options option.EBPFSharedOptions) error
 	if enabled {
 		return nil
 	}
-	if options.DataPlane != "" || options.DNSMode != "" || len(options.Interface) > 0 || options.IPv6 != nil || options.BypassPrivateAddress != nil ||
+	if options.AllowDefaultUpstreamInterface || options.DataPlane != "" || options.DNSMode != "" || len(options.Interface) > 0 || options.IPv6 != nil || options.BypassPrivateAddress != nil ||
 		len(options.BypassExclude) > 0 ||
 		len(options.IncludeSourceCIDR) > 0 || len(options.ExcludeSourceCIDR) > 0 ||
 		len(options.IncludeMACAddress) > 0 || len(options.ExcludeMACAddress) > 0 ||
-		len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 {
+		len(options.BypassPort) > 0 || len(options.BypassPortRange) > 0 ||
+		len(options.BypassRuleSet) > 0 {
 		return E.New("shared options require shared interception")
+	}
+	return nil
+}
+
+func validatePortPolicyCapacity(name string, ranges []portRange, dnsMode string, enableTCP, enableUDP bool) error {
+	entries := make(map[uint32]struct{})
+	add := func(protocol uint8, port uint16) {
+		entries[uint32(protocol)<<16|uint32(port)] = struct{}{}
+	}
+	for _, portRange := range ranges {
+		for port := portRange.Start; port <= portRange.End; port++ {
+			if port == 53 && dnsMode != dnsModeOff {
+				continue
+			}
+			if enableTCP {
+				add(commonEBPF.ProtocolTCP, port)
+			}
+			if enableUDP {
+				add(commonEBPF.ProtocolUDP, port)
+			}
+			if port == portRange.End {
+				break
+			}
+		}
+	}
+	if dnsMode == dnsModeHijack || dnsMode == dnsModeRespectPolicy || dnsMode == dnsModeOff {
+		if enableTCP {
+			add(commonEBPF.ProtocolTCP, 53)
+		}
+		if enableUDP {
+			add(commonEBPF.ProtocolUDP, 53)
+		}
+	}
+	if len(entries) > commonEBPF.TCPolicyPortCapacity {
+		return E.New(name, " expands to ", len(entries), " port policy entries, exceeding eBPF TC port policy capacity ", commonEBPF.TCPolicyPortCapacity)
 	}
 	return nil
 }
@@ -328,23 +415,49 @@ func normalizeSharedOptions(options option.EBPFSharedOptions) (option.EBPFShared
 	}
 	options.Interface = interfaces
 	var err error
-	options.IncludeSourceCIDR, err = normalizeSourceCIDR("include_source_cidr", options.IncludeSourceCIDR)
+	options.IncludeSourceCIDR, err = normalizeCIDRs("shared.include_source_cidr", options.IncludeSourceCIDR)
 	if err != nil {
 		return option.EBPFSharedOptions{}, err
 	}
-	options.ExcludeSourceCIDR, err = normalizeSourceCIDR("exclude_source_cidr", options.ExcludeSourceCIDR)
+	options.ExcludeSourceCIDR, err = normalizeCIDRs("shared.exclude_source_cidr", options.ExcludeSourceCIDR)
 	if err != nil {
 		return option.EBPFSharedOptions{}, err
 	}
 	return options, nil
 }
 
-func normalizeSourceCIDR(name string, prefixes []netip.Prefix) (badoption.Listable[netip.Prefix], error) {
-	normalized := make(badoption.Listable[netip.Prefix], 0, len(prefixes))
+func normalizeBypassMarks(rules []option.EBPFMarkMatch) ([]commonEBPF.MarkMatch, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	result := make([]commonEBPF.MarkMatch, 0, len(rules))
+	seen := make(map[commonEBPF.MarkMatch]struct{}, len(rules))
+	for _, rule := range rules {
+		match := commonEBPF.MarkMatch{Mark: uint32(rule.Mark), Mask: uint32(rule.Mask)}
+		if match.Mask == 0 {
+			return nil, E.New("invalid local.bypass_mark: mask must be non-zero")
+		}
+		if match.Mark&^match.Mask != 0 {
+			return nil, E.New("invalid local.bypass_mark: mark has bits outside mask")
+		}
+		if _, exists := seen[match]; exists {
+			continue
+		}
+		seen[match] = struct{}{}
+		result = append(result, match)
+	}
+	if len(result) > commonEBPF.MaxBypassMarks {
+		return nil, E.New("local.bypass_mark exceeds maximum entries: ", len(result), " > ", commonEBPF.MaxBypassMarks)
+	}
+	return result, nil
+}
+
+func normalizeCIDRs(name string, prefixes []netip.Prefix) (badoption.Listable[netip.Prefix], error) {
+	var normalized badoption.Listable[netip.Prefix]
 	seen := make(map[netip.Prefix]struct{}, len(prefixes))
 	for _, prefix := range prefixes {
 		if !prefix.IsValid() {
-			return nil, E.New("invalid shared.", name)
+			return nil, E.New("invalid ", name, " prefix")
 		}
 		prefix = prefix.Masked()
 		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
@@ -357,46 +470,6 @@ func normalizeSourceCIDR(name string, prefixes []netip.Prefix) (badoption.Listab
 		normalized = append(normalized, prefix)
 	}
 	return normalized, nil
-}
-
-// normalizeBypassExclude masks and validates bypass_exclude prefixes. The
-// backend force-intercept slot holds a single prefix per address family, so
-// bypass_exclude accepts at most one IPv4 and one IPv6 prefix. These prefixes
-// are force-intercepted ahead of every bypass decision (private-address, port,
-// DNS, UID), so a VPN/CGNAT tail such as Tailscale's 100.64.0.0/10 can still
-// reach a proxy even when bypass_private_address would otherwise pass it in
-// kernel.
-
-//nolint:lll
-func normalizeBypassExclude(name string, prefixes []netip.Prefix) ([]netip.Prefix, error) {
-	if len(prefixes) == 0 {
-		return nil, nil
-	}
-	result := make([]netip.Prefix, 0, len(prefixes))
-	seenIPv4 := netip.Prefix{}
-	seenIPv6 := netip.Prefix{}
-	for _, prefix := range prefixes {
-		if !prefix.IsValid() {
-			return nil, E.New("invalid ", name, " prefix")
-		}
-		prefix = prefix.Masked()
-		if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
-			prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96).Masked()
-		}
-		if prefix.Addr().Is4() {
-			if seenIPv4.IsValid() {
-				return nil, E.New(name, " accepts at most one IPv4 prefix; got both ", seenIPv4, " and ", prefix)
-			}
-			seenIPv4 = prefix
-		} else {
-			if seenIPv6.IsValid() {
-				return nil, E.New(name, " accepts at most one IPv6 prefix; got both ", seenIPv6, " and ", prefix)
-			}
-			seenIPv6 = prefix
-		}
-		result = append(result, prefix)
-	}
-	return result, nil
 }
 
 func parseSharedMACAddresses(name string, addresses []string) ([]commonEBPF.MACAddress, error) {

@@ -26,7 +26,7 @@ func TestRouterQUICSniffCacheCloseWithoutParent(t *testing.T) {
 	onClose := router.wrapQUICSniffIdleCache(metadata, nil)
 	require.NotNil(t, onClose)
 	onClose(nil)
-	host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+	host, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 	require.True(t, loaded)
 	require.Equal(t, metadata.SniffHost, host)
 }
@@ -56,7 +56,7 @@ func TestRouterQUICSniffCacheInterrupt(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, 1, outer.removals)
 					require.Equal(t, 1, inner.removals)
-					_, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+					_, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 					require.Equal(t, !testCase.closedCache, loaded)
 				}
 			}
@@ -74,7 +74,7 @@ func TestRouterQUICSniffCacheInterrupt(t *testing.T) {
 			if testCase.withParent {
 				require.Equal(t, 1, parentCalls)
 			}
-			host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+			host, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 			require.Equal(t, !testCase.closedCache, loaded)
 			if loaded {
 				require.Equal(t, metadata.SniffHost, host)
@@ -98,11 +98,11 @@ func TestRouterQUICSniffCacheHandshakeResponseFailure(t *testing.T) {
 		require.Equal(t, 1, conn.closes)
 		require.Equal(t, 1, remote.closes)
 		require.Equal(t, 1, group.removals)
-		host, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+		host, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 		require.True(t, loaded)
 		require.Equal(t, metadata.SniffHost, host)
 	}))
-	manager := NewConnectionManager(logger.NOP())
+	manager := NewConnectionManager(context.Background(), logger.NOP())
 	manager.NewPacketConnection(context.Background(), &quicCloseDialer{remote: remote}, conn, metadata, onClose)
 	require.Equal(t, 1, parentCalls)
 	group.group.Interrupt(true)
@@ -177,11 +177,11 @@ func TestRouterQUICSniffCacheRefreshAndExpiry(t *testing.T) {
 	t.Cleanup(router.quicSniffCache.Close)
 	source := M.ParseSocksaddr("127.0.0.1:10000")
 	destination := M.ParseSocksaddr("1.1.1.1:443")
-	router.cacheQUICSniff(source, destination, "old.example")
+	router.cacheQUICSniff("", "", source, destination, "old.example")
 	time.Sleep(120 * time.Millisecond)
-	router.cacheQUICSniff(source, destination, "new.example")
+	router.cacheQUICSniff("", "", source, destination, "new.example")
 	time.Sleep(120 * time.Millisecond)
-	host, loaded := router.lookupQUICSniff(source, destination)
+	host, loaded := router.lookupQUICSniff("", "", source, destination)
 	require.True(t, loaded)
 	require.Equal(t, "new.example", host)
 	require.Eventually(t, func() bool {
@@ -194,13 +194,13 @@ func TestRouterQUICSniffCacheLookupRefreshesTTL(t *testing.T) {
 	t.Cleanup(router.quicSniffCache.Close)
 	source := M.ParseSocksaddr("127.0.0.1:10000")
 	destination := M.ParseSocksaddr("1.1.1.1:443")
-	router.cacheQUICSniff(source, destination, "example.com")
+	router.cacheQUICSniff("", "", source, destination, "example.com")
 	time.Sleep(120 * time.Millisecond)
-	host, loaded := router.lookupQUICSniff(source, destination)
+	host, loaded := router.lookupQUICSniff("", "", source, destination)
 	require.True(t, loaded)
 	require.Equal(t, "example.com", host)
 	time.Sleep(120 * time.Millisecond)
-	host, loaded = router.lookupQUICSniff(source, destination)
+	host, loaded = router.lookupQUICSniff("", "", source, destination)
 	require.True(t, loaded)
 	require.Equal(t, "example.com", host)
 	require.Eventually(t, func() bool {
@@ -213,7 +213,7 @@ func TestRouterQUICSniffCacheRefreshesOnCloseAfterOriginalExpiry(t *testing.T) {
 	t.Cleanup(router.quicSniffCache.Close)
 	source := M.ParseSocksaddr("127.0.0.1:10000")
 	destination := M.ParseSocksaddr("1.1.1.1:443")
-	router.cacheQUICSniff(source, destination, "example.com")
+	router.cacheQUICSniff("", "", source, destination, "example.com")
 	require.Eventually(t, func() bool {
 		return router.quicSniffCache.Len() == 0
 	}, time.Second, 10*time.Millisecond)
@@ -228,7 +228,7 @@ func TestRouterQUICSniffCacheRefreshesOnCloseAfterOriginalExpiry(t *testing.T) {
 	})
 	onClose(nil)
 	require.True(t, closed)
-	host, loaded := router.lookupQUICSniff(source, destination)
+	host, loaded := router.lookupQUICSniff("", "", source, destination)
 	require.True(t, loaded)
 	require.Equal(t, "example.com", host)
 }
@@ -238,7 +238,7 @@ func TestRouterQUICSniffCacheCloseKeepsNewerHost(t *testing.T) {
 	t.Cleanup(router.quicSniffCache.Close)
 	source := M.ParseSocksaddr("127.0.0.1:10000")
 	destination := M.ParseSocksaddr("1.1.1.1:443")
-	router.cacheQUICSniff(source, destination, "new.example")
+	router.cacheQUICSniff("", "", source, destination, "new.example")
 	onClose := router.wrapQUICSniffIdleCache(adapter.InboundContext{
 		Protocol:    C.ProtocolQUIC,
 		Source:      source,
@@ -246,7 +246,7 @@ func TestRouterQUICSniffCacheCloseKeepsNewerHost(t *testing.T) {
 		SniffHost:   "old.example",
 	}, func(error) {})
 	onClose(nil)
-	host, loaded := router.lookupQUICSniff(source, destination)
+	host, loaded := router.lookupQUICSniff("", "", source, destination)
 	require.True(t, loaded)
 	require.Equal(t, "new.example", host)
 }
@@ -265,7 +265,72 @@ func TestRouterQUICSniffCacheCloseUsesOriginalDestinationAfterOverride(t *testin
 		SniffHost:         "example.com",
 	}, func(error) {})
 	onClose(nil)
-	host, loaded := router.lookupQUICSniff(source, originDestination)
+	host, loaded := router.lookupQUICSniff("", "", source, originDestination)
 	require.True(t, loaded)
 	require.Equal(t, "example.com", host)
+}
+
+func TestRouterQUICSniffCacheIsolatesInboundAndUser(t *testing.T) {
+	router := &Router{
+		logger:         logger.NOP(),
+		quicSniffCache: expiringmap.New[quicSniffCacheKey, string](time.Minute),
+	}
+	t.Cleanup(router.quicSniffCache.Close)
+	source := M.ParseSocksaddr("10.0.0.2:40000")
+	destination := M.ParseSocksaddr("1.1.1.1:443")
+
+	aliceMeta := adapter.InboundContext{
+		Inbound:     "ovpn-server",
+		User:        "alice",
+		Protocol:    C.ProtocolQUIC,
+		Source:      source,
+		Destination: destination,
+		SniffHost:   "alice.example",
+	}
+	router.processQUICSniff(context.Background(), &aliceMeta)
+
+	// Same user + same inbound restores SNI.
+	aliceShortHeader := adapter.InboundContext{
+		Inbound:     "ovpn-server",
+		User:        "alice",
+		Protocol:    C.ProtocolQUIC,
+		Source:      source,
+		Destination: destination,
+	}
+	router.processQUICSniff(context.Background(), &aliceShortHeader)
+	require.Equal(t, "alice.example", aliceShortHeader.SniffHost)
+
+	// Different authenticated user on the same inbound and reassigned tunnel IP must not reuse alice's SNI.
+	bobShortHeader := adapter.InboundContext{
+		Inbound:     "ovpn-server",
+		User:        "bob",
+		Protocol:    C.ProtocolQUIC,
+		Source:      source,
+		Destination: destination,
+	}
+	router.processQUICSniff(context.Background(), &bobShortHeader)
+	require.Empty(t, bobShortHeader.SniffHost)
+
+	// Different inbound sharing the same private source/destination must not reuse alice's SNI.
+	otherInboundShortHeader := adapter.InboundContext{
+		Inbound:     "tun-other",
+		User:        "alice",
+		Protocol:    C.ProtocolQUIC,
+		Source:      source,
+		Destination: destination,
+	}
+	router.processQUICSniff(context.Background(), &otherInboundShortHeader)
+	require.Empty(t, otherInboundShortHeader.SniffHost)
+
+	// Idle-close refresh for alice must stay scoped to (ovpn-server, alice).
+	onClose := router.wrapQUICSniffIdleCache(aliceMeta, nil)
+	require.NotNil(t, onClose)
+	onClose(nil)
+	_, bobLoaded := router.lookupQUICSniff("ovpn-server", "bob", source, destination)
+	require.False(t, bobLoaded)
+	_, otherInboundLoaded := router.lookupQUICSniff("tun-other", "alice", source, destination)
+	require.False(t, otherInboundLoaded)
+	aliceCached, aliceLoaded := router.lookupQUICSniff("ovpn-server", "alice", source, destination)
+	require.True(t, aliceLoaded)
+	require.Equal(t, "alice.example", aliceCached)
 }

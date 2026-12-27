@@ -4,60 +4,137 @@ import (
 	"net/netip"
 	"sync"
 
+	E "github.com/sagernet/sing/common/exceptions"
+
 	"go4.org/netipx"
 )
 
 type addressPool struct {
 	access    sync.Mutex
 	prefix    netip.Prefix
-	reserved  netip.Addr
-	last      netip.Addr
-	next      netip.Addr
-	allocated map[netip.Addr]struct{}
+	usable    *netipx.IPSet
+	shared    addressCursor
+	users     map[string]*addressCursor
+	userSets  map[string]*netipx.IPSet
+	reserved  *netipx.IPSet
+	allocated map[netip.Addr]*serverSession
 }
 
-func newAddressPool(address netip.Prefix) *addressPool {
+type addressCursor struct {
+	ranges []netipx.IPRange
+	index  int
+	next   netip.Addr
+}
+
+func newAddressPool(address netip.Prefix, userPools map[string][]netip.Prefix, reserved *netipx.IPSet) (*addressPool, error) {
 	prefix := address.Masked()
-	return &addressPool{
+	var builder netipx.IPSetBuilder
+	builder.AddPrefix(prefix)
+	builder.Remove(address.Addr())
+	builder.Remove(prefix.Addr())
+	if address.Addr().Is4() {
+		builder.Remove(netipx.PrefixLastIP(prefix))
+	}
+	usable, err := builder.IPSet()
+	if err != nil {
+		return nil, err
+	}
+	if len(usable.Ranges()) == 0 {
+		return nil, E.New("address ", address, " leaves no addresses to assign")
+	}
+	pool := &addressPool{
 		prefix:    prefix,
-		reserved:  address.Addr(),
-		last:      netipx.PrefixLastIP(prefix),
-		next:      prefix.Addr(),
-		allocated: make(map[netip.Addr]struct{}),
+		usable:    usable,
+		users:     make(map[string]*addressCursor),
+		userSets:  make(map[string]*netipx.IPSet),
+		reserved:  reserved,
+		allocated: make(map[netip.Addr]*serverSession),
 	}
+	for username, prefixes := range userPools {
+		var userBuilder netipx.IPSetBuilder
+		for _, userPrefix := range prefixes {
+			if userPrefix.Addr().Is4() != address.Addr().Is4() {
+				continue
+			}
+			if !usable.OverlapsPrefix(userPrefix) {
+				return nil, E.New("address pool ", userPrefix, " for user ", username, " has no usable addresses")
+			}
+			userBuilder.AddPrefix(userPrefix)
+		}
+		userBuilder.Intersect(usable)
+		userSet, _ := userBuilder.IPSet()
+		if ranges := userSet.Ranges(); len(ranges) > 0 {
+			pool.users[username] = &addressCursor{ranges: ranges}
+			pool.userSets[username] = userSet
+		}
+	}
+	builder.RemoveSet(reserved)
+	shared, _ := builder.IPSet()
+	pool.shared.ranges = shared.Ranges()
+	return pool, nil
 }
 
-func (p *addressPool) usable(address netip.Addr) bool {
-	if address == p.reserved || address == p.prefix.Addr() {
-		return false
-	}
-	return !address.Is4() || address != p.last
-}
-
-func (p *addressPool) allocate() (netip.Addr, bool) {
+func (p *addressPool) allocate(username string, owner *serverSession) (netip.Addr, bool) {
 	p.access.Lock()
 	defer p.access.Unlock()
-	start := p.next
+	cursor := p.users[username]
+	if cursor == nil {
+		cursor = &p.shared
+	}
+	if len(cursor.ranges) == 0 {
+		return netip.Addr{}, false
+	}
+	if !cursor.next.IsValid() {
+		cursor.next = cursor.ranges[0].From()
+	}
+	start := cursor.next
 	for {
-		candidate := p.next
-		if candidate == p.last {
-			p.next = p.prefix.Addr()
+		candidate := cursor.next
+		if candidate == cursor.ranges[cursor.index].To() {
+			cursor.index = (cursor.index + 1) % len(cursor.ranges)
+			cursor.next = cursor.ranges[cursor.index].From()
 		} else {
-			p.next = candidate.Next()
+			cursor.next = candidate.Next()
 		}
-		_, inUse := p.allocated[candidate]
-		if !inUse && p.usable(candidate) {
-			p.allocated[candidate] = struct{}{}
+		if _, inUse := p.allocated[candidate]; !inUse {
+			p.allocated[candidate] = owner
 			return candidate, true
 		}
-		if p.next == start {
+		if cursor.next == start {
 			return netip.Addr{}, false
 		}
 	}
 }
 
-func (p *addressPool) release(address netip.Addr) {
+func (p *addressPool) allocateSpecificLocked(address netip.Addr, username string, owner *serverSession) (bool, string) {
+	if !p.prefix.Contains(address) {
+		return false, "outside pool " + p.prefix.String()
+	}
+	if !p.usable.Contains(address) {
+		return false, "not assignable in pool " + p.prefix.String()
+	}
+	if userSet, hasUserPool := p.userSets[username]; hasUserPool {
+		if !userSet.Contains(address) {
+			return false, "outside user address pool"
+		}
+	} else if p.reserved != nil && p.reserved.Contains(address) {
+		return false, "reserved for another user"
+	}
+	if existingOwner, inUse := p.allocated[address]; inUse && existingOwner != owner {
+		return false, "already in use"
+	}
+	p.allocated[address] = owner
+	return true, ""
+}
+
+func (p *addressPool) releaseLocked(address netip.Addr, owner *serverSession) {
+	if p.allocated[address] == owner {
+		delete(p.allocated, address)
+	}
+}
+
+func (p *addressPool) release(address netip.Addr, owner *serverSession) {
 	p.access.Lock()
 	defer p.access.Unlock()
-	delete(p.allocated, address)
+	p.releaseLocked(address, owner)
 }

@@ -34,7 +34,14 @@ func (r *platformAutoRedirect) Start() error {
 	if len(r.inbound.tunOptions.Inet6Address) > 0 {
 		listenAddress = netip.IPv6Unspecified()
 	}
-	redirectServer := tun.NewRedirectServer(r.inbound.ctx, handler, r.inbound.logger, listenAddress)
+	redirectServer := tun.NewRedirectServer(
+		r.inbound.ctx,
+		handler,
+		r.inbound.logger,
+		listenAddress,
+		&r.inbound.tunOptions,
+		r.inbound.networkManager.InterfaceFinder(),
+	)
 	if listenAddress.Is6() {
 		redirectServer.SetExternalTransparent()
 	}
@@ -49,12 +56,16 @@ func (r *platformAutoRedirect) Start() error {
 	if err != nil {
 		return E.Cause(err, "adopt redirect listener")
 	}
-	redirectServer.StartWithListener(listener)
+	err = redirectServer.StartWithListener(listener)
+	if err != nil {
+		return E.Cause(err, "start redirect server")
+	}
 	session, err := r.inbound.platformInterface.CreateAutoRedirect(adapter.AutoRedirectOptions{
 		TunOptions:                     &r.inbound.tunOptions,
 		TableName:                      "sing-box",
 		RedirectPort:                   redirectServer.Port(),
 		RedirectListenerFileDescriptor: redirectServer.ListenerFileDescriptor,
+		RedirectPacketFileDescriptor:   redirectServer.PacketFileDescriptor,
 		RouteAddressSetFileDescriptor:  r.routeAddressSetFileDescriptor,
 		Handler:                        handler,
 	})
@@ -121,5 +132,5 @@ func (r *platformAutoRedirect) Close() error {
 	r.sessionAccess.Lock()
 	session := r.session
 	r.sessionAccess.Unlock()
-	return common.Close(session, common.PtrOrNil(r.redirectServer))
+	return common.Close(common.PtrOrNil(r.redirectServer), session)
 }

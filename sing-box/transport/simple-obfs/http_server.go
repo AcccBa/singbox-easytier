@@ -4,12 +4,50 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"time"
 )
+
+const (
+	httpObfsReadBufferSize  = 4096
+	maxHTTPObfsHeaderBytes  = 16 * 1024
+	maxHTTPObfsBodyBytes    = 64 * 1024
+	maxHTTPObfsBodyWireRead = maxHTTPObfsBodyBytes*2 + httpObfsReadBufferSize
+)
+
+var (
+	errHTTPObfsHeaderTooLarge = errors.New("simple-obfs HTTP request header too large")
+	errHTTPObfsBodyTooLarge   = errors.New("simple-obfs HTTP request body too large")
+)
+
+type limitedConnReader struct {
+	conn      net.Conn
+	readTotal int64
+	remaining int64
+	limited   bool
+	exceeded  bool
+}
+
+func (r *limitedConnReader) Read(p []byte) (int, error) {
+	if !r.limited {
+		return r.conn.Read(p)
+	}
+	if r.remaining <= 0 {
+		r.exceeded = true
+		return 0, io.ErrUnexpectedEOF
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+	n, err := r.conn.Read(p)
+	r.readTotal += int64(n)
+	r.remaining -= int64(n)
+	return n, err
+}
 
 type HTTPObfsServer struct {
 	net.Conn
@@ -26,22 +64,54 @@ func (c *HTTPObfsServer) Read(p []byte) (int, error) {
 		return n, nil
 	}
 	if c.firstRequest {
-		reader := bufio.NewReader(c.Conn)
+		limited := &limitedConnReader{
+			conn:      c.Conn,
+			remaining: maxHTTPObfsHeaderBytes + httpObfsReadBufferSize,
+			limited:   true,
+		}
+		reader := bufio.NewReaderSize(limited, httpObfsReadBufferSize)
 		request, err := http.ReadRequest(reader)
 		if err != nil {
+			if limited.exceeded {
+				_ = c.Conn.Close()
+				return 0, errHTTPObfsHeaderTooLarge
+			}
 			return 0, err
+		}
+		headerBytes := limited.readTotal - int64(reader.Buffered())
+		if headerBytes > maxHTTPObfsHeaderBytes {
+			_ = c.Conn.Close()
+			return 0, errHTTPObfsHeaderTooLarge
 		}
 		if request.Method != http.MethodGet || request.Header.Get("Connection") != "Upgrade" {
-			request.Body.Close()
+			_ = c.Conn.Close()
 			return 0, io.EOF
 		}
-		body, err := io.ReadAll(request.Body)
-		request.Body.Close()
+		if request.ContentLength > maxHTTPObfsBodyBytes {
+			_ = c.Conn.Close()
+			return 0, errHTTPObfsBodyTooLarge
+		}
+		limited.remaining = maxHTTPObfsBodyWireRead
+		body, err := io.ReadAll(io.LimitReader(request.Body, maxHTTPObfsBodyBytes+1))
 		if err != nil {
+			if limited.exceeded {
+				_ = c.Conn.Close()
+				return 0, errHTTPObfsBodyTooLarge
+			}
+			_ = c.Conn.Close()
 			return 0, err
 		}
+		if int64(len(body)) > maxHTTPObfsBodyBytes {
+			_ = c.Conn.Close()
+			return 0, errHTTPObfsBodyTooLarge
+		}
+		limited.limited = false
+		_ = request.Body.Close()
 		c.reader = reader
 		c.firstRequest = false
+		if len(body) == 0 {
+			return c.reader.Read(p)
+		}
 		n := copy(p, body)
 		c.buffer = body[n:]
 		return n, nil

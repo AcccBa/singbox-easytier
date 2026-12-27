@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,11 +38,12 @@ func RegisterLoadBalance(registry *outbound.Registry) {
 }
 
 var (
-	_ adapter.ConnectionOutboundGroup = (*LoadBalance)(nil)
-	_ adapter.LoadBalanceGroup        = (*LoadBalance)(nil)
-	_ adapter.PreMatchOutboundGroup   = (*LoadBalance)(nil)
-	_ adapter.InterfaceUpdateListener = (*LoadBalance)(nil)
-	_ adapter.Referrer                = (*LoadBalance)(nil)
+	_ adapter.ConnectionOutboundGroup       = (*LoadBalance)(nil)
+	_ adapter.LoadBalanceGroup              = (*LoadBalance)(nil)
+	_ adapter.PreMatchOutboundGroup         = (*LoadBalance)(nil)
+	_ adapter.PreMatchPeekableOutboundGroup = (*LoadBalance)(nil)
+	_ adapter.InterfaceUpdateListener       = (*LoadBalance)(nil)
+	_ adapter.Referrer                      = (*LoadBalance)(nil)
 )
 
 const (
@@ -85,12 +87,16 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 	default:
 		return nil, E.New("load-balance strategy not found: ", strategy)
 	}
+	tags, err := bindOptionalMembers(ctx, options.Outbounds)
+	if err != nil {
+		return nil, err
+	}
 	outbound := &LoadBalance{
-		Adapter:     outbound.NewAdapter(C.TypeLoadBalance, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.Outbounds),
+		Adapter:     outbound.NewAdapter(C.TypeLoadBalance, tag, []string{N.NetworkTCP, N.NetworkUDP}, tags),
 		ctx:         ctx,
 		outbound:    service.FromContext[adapter.OutboundManager](ctx),
 		logger:      logger,
-		tags:        options.Outbounds,
+		tags:        tags,
 		link:        options.URL,
 		interval:    time.Duration(options.Interval),
 		ttl:         time.Duration(options.TTL),
@@ -107,6 +113,22 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 		useAllProviders: options.UseAllProviders,
 	}
 	return outbound, nil
+}
+
+func (s *LoadBalance) Dependencies() []string {
+	var providerTags []string
+	if !s.useAllProviders {
+		providerTags = s.providerTags
+	}
+	return providerDependencies(
+		s.Tag(),
+		s.Adapter.Dependencies(),
+		s.provider,
+		providerTags,
+		s.useAllProviders,
+		s.exclude,
+		s.include,
+	)
 }
 
 func (s *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -146,11 +168,6 @@ func (s *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 		}
 		outbounds = append(outbounds, detour)
 	}
-	if len(s.tags) == 0 {
-		detour, _ := s.outbound.Outbound("Compatible")
-		s.tags = append(s.tags, detour.Tag())
-		outbounds = append(outbounds, detour)
-	}
 	group, err := NewLoadBalanceGroup(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.idleTimeout, s.ttl, s.strategy)
 	if err != nil {
 		return err
@@ -162,6 +179,26 @@ func (s *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 		p := s.providers[providerTag]
 		element := p.RegisterCallback(s.onProviderUpdated)
 		scope.Add(func() error { p.UnregisterCallback(element); return nil })
+	}
+	if len(s.providerTags) > 0 {
+		// Outbounds a provider already holds (inline providers, or providers loaded
+		// before this group was created) are members from the start.
+		_, outbounds, outboundsCache, err := collectProviderOutbounds(
+			s.Tag(),
+			"",
+			s.Adapter.Dependencies(),
+			s.outbound,
+			s.providers,
+			s.providerTags,
+			s.outboundsCache,
+			s.exclude,
+			s.include,
+		)
+		if err != nil {
+			return err
+		}
+		s.outboundsCache = outboundsCache
+		group.storeOutbounds(outbounds)
 	}
 	return nil
 }
@@ -182,6 +219,9 @@ func (s *LoadBalance) AttachConnection(closer io.Closer) func() {
 }
 
 func (s *LoadBalance) All() []string {
+	if s.group == nil {
+		return slices.Clone(s.tags)
+	}
 	var all []string
 	for _, outbound := range s.group.loadOutbounds() {
 		all = append(all, outbound.Tag())
@@ -189,23 +229,76 @@ func (s *LoadBalance) All() []string {
 	return all
 }
 
-func (s *LoadBalance) References() []string {
+func (s *LoadBalance) References() ([]string, []string) {
 	if s.group == nil {
-		return s.Dependencies()
+		return s.Dependencies(), nil
 	}
 	// Any candidate may be selected, including members supplied by providers.
-	return s.All()
+	return s.All(), nil
 }
 
 func (s *LoadBalance) SelectPreMatchOutbound(metadata *adapter.InboundContext, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction) {
 	s.group.Touch()
+	if s.group.selectPreMatchFn != nil {
+		return s.group.selectPreMatchFn(metadata, selectOutbound)
+	}
 	var (
 		preMatchOutbound adapter.Outbound
 		preMatchAction   adapter.PreMatchAction
 	)
 	s.group.UnwrapPreMatch(metadata, func(outbound adapter.Outbound) bool {
 		preMatchOutbound, preMatchAction = selectOutbound(outbound)
+		if preMatchOutbound == nil {
+			return false
+		}
+		if preMatchAction == adapter.PreMatchReject {
+			return false
+		}
+		// Non-ICMP PreMatchLocal returns ActionAccept and falls back to L4
+		// (where the handoff chain is reused or SelectConnection runs once),
+		// so do not consume round-robin / fallback slots during L3 pre-match.
+		if preMatchAction == adapter.PreMatchLocal && (metadata == nil || metadata.Network != N.NetworkICMP) {
+			return false
+		}
+		return true
+	})
+	return preMatchOutbound, preMatchAction
+}
+
+func (s *LoadBalance) PeekPreMatchOutbound(metadata *adapter.InboundContext, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction) {
+	s.group.Touch()
+	var (
+		preMatchOutbound adapter.Outbound
+		preMatchAction   adapter.PreMatchAction
+	)
+	s.group.UnwrapPreMatchPeek(metadata, func(outbound adapter.Outbound) bool {
+		preMatchOutbound, preMatchAction = selectOutbound(outbound)
 		return preMatchOutbound != nil
+	})
+	return preMatchOutbound, preMatchAction
+}
+
+func (s *LoadBalance) CommitPreMatchOutbound(metadata *adapter.InboundContext, candidate adapter.Outbound, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction) {
+	if candidate == nil || s.group.commitCandidateFn == nil {
+		return s.SelectPreMatchOutbound(metadata, selectOutbound)
+	}
+	s.group.Touch()
+	var (
+		preMatchOutbound adapter.Outbound
+		preMatchAction   adapter.PreMatchAction
+	)
+	s.group.commitCandidateFn(metadata, candidate, true, func(outbound adapter.Outbound) bool {
+		preMatchOutbound, preMatchAction = selectOutbound(outbound)
+		if preMatchOutbound == nil {
+			return false
+		}
+		if preMatchAction == adapter.PreMatchReject {
+			return false
+		}
+		if preMatchAction == adapter.PreMatchLocal && (metadata == nil || metadata.Network != N.NetworkICMP) {
+			return false
+		}
+		return true
 	})
 	return preMatchOutbound, preMatchAction
 }
@@ -256,7 +349,9 @@ func (s *LoadBalance) DialContext(ctx context.Context, network string, destinati
 		return s.group.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.OnConnectionFailure(ctx)
+	if adapter.ShouldNotifyConnectionFailure(ctx, err) {
+		s.OnConnectionFailure(ctx)
+	}
 	return nil, err
 }
 
@@ -272,7 +367,9 @@ func (s *LoadBalance) ListenPacket(ctx context.Context, destination M.Socksaddr)
 		return s.group.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsResourceDownloadFromContext(ctx)), nil
 	}
 	s.logger.ErrorContext(ctx, err)
-	s.OnConnectionFailure(ctx)
+	if adapter.ShouldNotifyConnectionFailure(ctx, err) {
+		s.OnConnectionFailure(ctx)
+	}
 	return nil, err
 }
 
@@ -289,8 +386,9 @@ func loadBalanceDialMetadata(ctx context.Context, network string, destination M.
 func (s *LoadBalance) onProviderUpdated(tag string) error {
 	s.providerAccess.Lock()
 	_, outbounds, outboundsCache, err := collectProviderOutbounds(
+		s.Tag(),
 		tag,
-		s.Dependencies(),
+		s.Adapter.Dependencies(),
 		s.outbound,
 		s.providers,
 		s.providerTags,
@@ -325,32 +423,38 @@ type outboundMatcher = func(outbound adapter.Outbound) bool
 
 type strategyFn = func(metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound
 
+type selectPreMatchFn = func(metadata *adapter.InboundContext, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction)
+
+type commitCandidateFn = func(metadata *adapter.InboundContext, candidate adapter.Outbound, touch bool, matcher outboundMatcher) adapter.Outbound
+
 type LoadBalanceGroup struct {
 	ctx context.Context
 	// router                       adapter.Router
-	tag             string
-	outbound        adapter.OutboundManager
-	pause           pause.Manager
-	pauseCallback   *list.Element[pause.Callback]
-	logger          log.Logger
-	outbounds       []adapter.Outbound
-	outboundsAccess sync.RWMutex
-	link            string
-	interval        time.Duration
-	idleTimeout     time.Duration
-	ttl             time.Duration
-	history         *urltest.HistoryStorage
-	checking        sync.Mutex
-	fallbackIdx     atomic.Uint32
-	fallbackAccess  sync.Mutex
-	interruptGroup  *interrupt.Group
-	access          sync.Mutex
-	ticker          *time.Ticker
-	close           chan struct{}
-	started         atomic.Bool
-	closed          bool
-	lastActive      common.TypedValue[time.Time]
-	strategyFn      strategyFn
+	tag               string
+	outbound          adapter.OutboundManager
+	pause             pause.Manager
+	pauseCallback     *list.Element[pause.Callback]
+	logger            log.Logger
+	outbounds         []adapter.Outbound
+	outboundsAccess   sync.RWMutex
+	link              string
+	interval          time.Duration
+	idleTimeout       time.Duration
+	ttl               time.Duration
+	history           *urltest.HistoryStorage
+	checking          sync.Mutex
+	fallbackIdx       atomic.Uint32
+	fallbackAccess    sync.Mutex
+	interruptGroup    *interrupt.Group
+	access            sync.Mutex
+	ticker            *time.Ticker
+	close             chan struct{}
+	started           atomic.Bool
+	closed            bool
+	lastActive        common.TypedValue[time.Time]
+	strategyFn        strategyFn
+	selectPreMatchFn  selectPreMatchFn
+	commitCandidateFn commitCandidateFn
 }
 
 func NewLoadBalanceGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, idleTimeout time.Duration, ttl time.Duration, strategy string) (*LoadBalanceGroup, error) {
@@ -493,10 +597,11 @@ func (g *LoadBalanceGroup) urlTestWait(ctx context.Context, force bool) (map[str
 func (g *LoadBalanceGroup) urlTestLocked(ctx context.Context, force bool) (map[string]uint16, error) {
 	ctx = urltest.ContextWithUnifiedDelay(ctx, urltest.UnifiedDelayFromContext(g.ctx))
 	outbounds := g.loadOutbounds()
-	result := URLTestOutbounds(ctx, g.outbound, g.history, g.logger, outbounds, g.link, g.interval, force)
+	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, outbounds, g.link, g.interval, force)
 	if g.tag != "" {
 		updateLoadBalanceURLTestHistory(g.outbound, g.history, g.tag, outbounds)
 	}
+	g.history.NotifyUpdated()
 	return result, nil
 }
 
@@ -580,6 +685,10 @@ func (g *LoadBalanceGroup) UnwrapPreMatch(metadata *adapter.InboundContext, matc
 	return g.strategyFn(metadata, true, matcher)
 }
 
+func (g *LoadBalanceGroup) UnwrapPreMatchPeek(metadata *adapter.InboundContext, matcher outboundMatcher) adapter.Outbound {
+	return g.strategyFn(metadata, false, matcher)
+}
+
 func (g *LoadBalanceGroup) AliveForTestUrl(proxy adapter.Outbound) bool {
 	return g.aliveForTestURL(proxy, N.NetworkTCP, make(map[string]bool))
 }
@@ -601,30 +710,70 @@ func (g *LoadBalanceGroup) aliveForTestURL(proxy adapter.Outbound, network strin
 	if selectedGroup, isGroup := proxy.(adapter.OutboundGroup); isGroup {
 		return g.aliveForTestURL(selectedGroup.Selected(network), network, checked)
 	}
+	if !slices.Contains(proxy.Network(), network) {
+		return false
+	}
 	return g.history.LoadURLTestHistory(proxy.Tag()) != nil
 }
 
-func (g *LoadBalanceGroup) aliveForMetadata(proxy adapter.Outbound, metadata *adapter.InboundContext) bool {
-	network := N.NetworkTCP
-	if metadata != nil && metadata.Network == N.NetworkUDP {
-		network = N.NetworkUDP
+func metadataNetwork(metadata *adapter.InboundContext) string {
+	if metadata != nil && metadata.Network != "" {
+		return metadata.Network
 	}
-	return g.aliveForTestURL(proxy, network, make(map[string]bool))
+	return N.NetworkTCP
 }
 
-func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, touch bool, matcher outboundMatcher) adapter.Outbound {
+func (g *LoadBalanceGroup) supportsNetwork(proxy adapter.Outbound, network string, checked map[string]bool) bool {
+	if proxy == nil || checked[proxy.Tag()] {
+		return false
+	}
+	checked[proxy.Tag()] = true
+	if nested, isLoadBalance := proxy.(adapter.LoadBalanceGroup); isLoadBalance {
+		for _, memberTag := range nested.All() {
+			member, loaded := g.outbound.Outbound(memberTag)
+			if loaded && g.supportsNetwork(member, network, checked) {
+				return true
+			}
+		}
+		return false
+	}
+	if selectedGroup, isGroup := proxy.(adapter.OutboundGroup); isGroup {
+		return g.supportsNetwork(selectedGroup.Selected(network), network, checked)
+	}
+	return slices.Contains(proxy.Network(), network)
+}
+
+func (g *LoadBalanceGroup) filterOutboundsByNetwork(outbounds []adapter.Outbound, network string) []adapter.Outbound {
+	var filtered []adapter.Outbound
+	for _, proxy := range outbounds {
+		if g.supportsNetwork(proxy, network, make(map[string]bool)) {
+			filtered = append(filtered, proxy)
+		}
+	}
+	return filtered
+}
+
+func (g *LoadBalanceGroup) aliveForMetadata(proxy adapter.Outbound, metadata *adapter.InboundContext) bool {
+	return g.aliveForTestURL(proxy, metadataNetwork(metadata), make(map[string]bool))
+}
+
+func (g *LoadBalanceGroup) nextFallback(outbounds []adapter.Outbound, metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
 	g.fallbackAccess.Lock()
 	defer g.fallbackAccess.Unlock()
-	length := len(outbounds)
-	if length == 0 {
+	if len(outbounds) == 0 {
 		return nil
 	}
+	candidates := g.filterOutboundsByNetwork(outbounds, metadataNetwork(metadata))
+	if len(candidates) == 0 {
+		return nil
+	}
+	length := len(candidates)
 	nextIndex := g.fallbackIdx.Load() + 1
-	outbound := outbounds[int(nextIndex)%length]
+	outbound := candidates[int(nextIndex)%length]
 	if matcher != nil && !matcher(outbound) {
 		return nil
 	}
-	if matcher == nil || touch {
+	if touch {
 		g.fallbackIdx.Store(nextIndex)
 	}
 	return outbound
@@ -729,7 +878,7 @@ func strategyRoundRobin(g *LoadBalanceGroup, url string) strategyFn {
 			}
 		}
 
-		return g.nextFallback(outbounds, touch, matcher)
+		return g.nextFallback(outbounds, metadata, touch, matcher)
 	}
 }
 
@@ -764,7 +913,7 @@ func strategyConsistentHashing(g *LoadBalanceGroup, url string) strategyFn {
 			}
 		}
 
-		return g.nextFallback(outbounds, touch, matcher)
+		return g.nextFallback(outbounds, metadata, touch, matcher)
 	}
 }
 
@@ -774,11 +923,147 @@ func strategyStickySessions(g *LoadBalanceGroup, url string) strategyFn {
 	})
 }
 
+func findOutboundByTag(outbounds []adapter.Outbound, tag string) adapter.Outbound {
+	for _, proxy := range outbounds {
+		if proxy.Tag() == tag {
+			return proxy
+		}
+	}
+	return nil
+}
+
 func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key uint64, length int) int) strategyFn {
 	maxRetry := 5
-	lruCache := common.Must1(freelru.New[uint64, int](1000, maphash.NewHasher[uint64]().Hash32, true))
+	lruCache := common.Must1(freelru.New[uint64, string](1000, maphash.NewHasher[uint64]().Hash32, true))
 	lruCache.SetLifetime(g.ttl)
 	hash := maphash.NewHasher[string]()
+	g.selectPreMatchFn = func(metadata *adapter.InboundContext, selectOutbound func(adapter.Outbound) (adapter.Outbound, adapter.PreMatchAction)) (adapter.Outbound, adapter.PreMatchAction) {
+		outbounds := g.loadOutbounds()
+		length := len(outbounds)
+		if length == 0 {
+			return nil, adapter.PreMatchContinue
+		}
+		key := hash.Hash(getKeyWithSrcAndDst(metadata))
+		shouldPersist := func(selected adapter.Outbound, action adapter.PreMatchAction) bool {
+			if action == adapter.PreMatchReject {
+				return false
+			}
+			if action == adapter.PreMatchLocal && (metadata == nil || metadata.Network != N.NetworkICMP) {
+				return false
+			}
+			// Persist PreMatchFlow, ICMP PreMatchLocal, and PreMatchContinue (so L4 replays
+			// the same sticky member for non-L3 outbounds).
+			return selected != nil || action == adapter.PreMatchContinue
+		}
+		if cachedTag, has := lruCache.Peek(key); has {
+			if candidate := findOutboundByTag(outbounds, cachedTag); candidate != nil && g.aliveForMetadata(candidate, metadata) {
+				selected, action := selectOutbound(candidate)
+				if shouldPersist(selected, action) {
+					lruCache.Get(key)
+				}
+				return selected, action
+			}
+		}
+		var (
+			cachedTag string
+			has       bool
+		)
+		cachedTag, has = lruCache.Peek(key)
+		var candidate adapter.Outbound
+		if has {
+			candidate = findOutboundByTag(outbounds, cachedTag)
+		}
+		validMapping := candidate != nil
+		attempts := maxRetry - 1
+		if !validMapping {
+			attempts = maxRetry
+		}
+		for range attempts {
+			proxy := outbounds[selectIndex(key, length)]
+			if g.aliveForMetadata(proxy, metadata) {
+				selected, action := selectOutbound(proxy)
+				if shouldPersist(selected, action) {
+					lruCache.Add(key, proxy.Tag())
+				}
+				return selected, action
+			}
+		}
+		for _, proxy := range outbounds {
+			if g.aliveForMetadata(proxy, metadata) {
+				selected, action := selectOutbound(proxy)
+				if shouldPersist(selected, action) {
+					lruCache.Add(key, proxy.Tag())
+				}
+				return selected, action
+			}
+		}
+		network := metadataNetwork(metadata)
+		candidates := g.filterOutboundsByNetwork(outbounds, network)
+		if len(candidates) == 0 {
+			return nil, adapter.PreMatchContinue
+		}
+		var fbProxy adapter.Outbound
+		if validMapping && g.supportsNetwork(candidate, network, make(map[string]bool)) {
+			fbProxy = candidate
+		} else {
+			fbProxy = candidates[int(jumpHash(key, int32(len(candidates))))]
+		}
+		selected, action := selectOutbound(fbProxy)
+		if shouldPersist(selected, action) {
+			lruCache.Add(key, fbProxy.Tag())
+		}
+		return selected, action
+	}
+	g.commitCandidateFn = func(metadata *adapter.InboundContext, preferred adapter.Outbound, touch bool, matcher outboundMatcher) adapter.Outbound {
+		if preferred == nil {
+			return nil
+		}
+		outbounds := g.loadOutbounds()
+		if len(outbounds) == 0 {
+			return nil
+		}
+		key := hash.Hash(getKeyWithSrcAndDst(metadata))
+		if cachedTag, has := lruCache.Peek(key); has {
+			if cached := findOutboundByTag(outbounds, cachedTag); cached != nil && g.aliveForMetadata(cached, metadata) {
+				if cached != preferred {
+					return nil
+				}
+				matched := matcher == nil || matcher(cached)
+				if touch && matched {
+					lruCache.Get(key)
+				}
+				if !matched {
+					return nil
+				}
+				return cached
+			}
+		}
+		if !slices.Contains(outbounds, preferred) {
+			return nil
+		}
+		eligible := g.aliveForMetadata(preferred, metadata)
+		if !eligible {
+			anyAlive := false
+			for _, proxy := range outbounds {
+				if g.aliveForMetadata(proxy, metadata) {
+					anyAlive = true
+					break
+				}
+			}
+			eligible = !anyAlive && g.supportsNetwork(preferred, metadataNetwork(metadata), make(map[string]bool))
+		}
+		if !eligible {
+			return nil
+		}
+		matched := matcher == nil || matcher(preferred)
+		if touch && matched {
+			lruCache.Add(key, preferred.Tag())
+		}
+		if !matched {
+			return nil
+		}
+		return preferred
+	}
 	return func(metadata *adapter.InboundContext, touch bool, matcher outboundMatcher) adapter.Outbound {
 		outbounds := g.loadOutbounds()
 		key := hash.Hash(getKeyWithSrcAndDst(metadata))
@@ -787,43 +1072,80 @@ func strategyStickySessionsWithIndex(g *LoadBalanceGroup, selectIndex func(key u
 			return nil
 		}
 		var (
-			idx int
-			has bool
+			cachedTag string
+			has       bool
 		)
 		if matcher == nil {
-			idx, has = lruCache.Get(key)
+			cachedTag, has = lruCache.Get(key)
 		} else {
-			idx, has = lruCache.Peek(key)
+			cachedTag, has = lruCache.Peek(key)
 		}
-		validMapping := has && idx < length
-		if !validMapping {
-			idx = selectIndex(key, length)
+		var candidate adapter.Outbound
+		if has {
+			candidate = findOutboundByTag(outbounds, cachedTag)
+		}
+		validMapping := candidate != nil
+		if validMapping && g.aliveForMetadata(candidate, metadata) {
+			matched := matcher == nil || matcher(candidate)
+			if matcher != nil && touch {
+				lruCache.Get(key)
+			}
+			if !matched {
+				return nil
+			}
+			return candidate
 		}
 
-		nowIdx := idx
-		for i := 1; i < maxRetry; i++ {
-			proxy := outbounds[nowIdx]
+		attempts := maxRetry - 1
+		if !validMapping {
+			attempts = maxRetry
+		}
+		for range attempts {
+			proxy := outbounds[selectIndex(key, length)]
 			if g.aliveForMetadata(proxy, metadata) {
 				matched := matcher == nil || matcher(proxy)
-				if !validMapping || nowIdx != idx {
-					lruCache.Add(key, nowIdx)
-				} else if matcher != nil {
-					lruCache.Get(key)
+				if touch {
+					lruCache.Add(key, proxy.Tag())
 				}
 				if !matched {
 					return nil
 				}
 				return proxy
-			} else {
-				nowIdx = selectIndex(key, length)
 			}
 		}
-		fbIdx := int(jumpHash(key, int32(length)))
-		matched := matcher == nil || matcher(outbounds[fbIdx])
-		lruCache.Add(key, fbIdx)
+
+		// When availability is poor, scan all members before falling back.
+		for _, proxy := range outbounds {
+			if g.aliveForMetadata(proxy, metadata) {
+				matched := matcher == nil || matcher(proxy)
+				if touch {
+					lruCache.Add(key, proxy.Tag())
+				}
+				if !matched {
+					return nil
+				}
+				return proxy
+			}
+		}
+
+		network := metadataNetwork(metadata)
+		candidates := g.filterOutboundsByNetwork(outbounds, network)
+		if len(candidates) == 0 {
+			return nil
+		}
+		var fbProxy adapter.Outbound
+		if validMapping && g.supportsNetwork(candidate, network, make(map[string]bool)) {
+			fbProxy = candidate
+		} else {
+			fbProxy = candidates[int(jumpHash(key, int32(len(candidates))))]
+		}
+		matched := matcher == nil || matcher(fbProxy)
+		if touch {
+			lruCache.Add(key, fbProxy.Tag())
+		}
 		if !matched {
 			return nil
 		}
-		return outbounds[fbIdx]
+		return fbProxy
 	}
 }

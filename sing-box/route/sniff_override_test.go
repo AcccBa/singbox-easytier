@@ -27,7 +27,7 @@ func TestSniffOverrideDestinationKeepsQUICCacheKey(t *testing.T) {
 	router.actionSniffOverrideDestination(context.Background(), &metadata, nil, nil, true)
 	require.Equal(t, original, metadata.OriginDestination)
 	router.wrapQUICSniffIdleCache(metadata, nil)(nil)
-	_, loaded := router.lookupQUICSniff(metadata.Source, metadata.Destination)
+	_, loaded := router.lookupQUICSniff(metadata.Inbound, metadata.User, metadata.Source, metadata.Destination)
 	require.False(t, loaded)
 	require.False(t, adapter.IsFinalAction(&R.RuleActionSniffOverrideDestination{}))
 }

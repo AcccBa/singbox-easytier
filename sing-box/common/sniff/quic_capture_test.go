@@ -135,6 +135,7 @@ func TestSniffQUICInitialFromQuicGo(t *testing.T) {
 	// Wait for captured packets
 	select {
 	case packets := <-packetsChan:
+		require.NotEmpty(t, packets)
 		t.Logf("Captured %d QUIC packets", len(packets))
 
 		for i, packet := range packets {

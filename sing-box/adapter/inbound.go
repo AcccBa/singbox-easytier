@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-box/common/tlsspoof"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -72,8 +73,7 @@ type InboundContext struct {
 
 	// cache
 
-	CacheIPs []netip.Addr
-	Domain   string
+	Domain string
 
 	// Deprecated: implement in rule action
 	InboundDetour             string
@@ -83,18 +83,17 @@ type InboundContext struct {
 	UDPDisableDomainUnmapping bool
 	UDPConnect                bool
 	UDPTimeout                time.Duration
-	TLSFragment               bool
+	TLSFragment               option.TLSFragment
 	TLSFragmentFallbackDelay  time.Duration
-	TLSRecordFragment         bool
 	TLSSpoof                  string
 	TLSSpoofMethod            tlsspoof.Method
 
-	NetworkStrategy     *C.NetworkStrategy
-	NetworkType         []C.InterfaceType
-	FallbackNetworkType []C.InterfaceType
-	FallbackDelay       time.Duration
+	NetworkStrategy *C.NetworkStrategy
+	FallbackDelay   time.Duration
 
 	DestinationAddresses                []netip.Addr
+	DestinationAddressesRouteOnly       bool
+	DialDestinationAddresses            []netip.Addr `json:"-"`
 	DNSResponse                         *dns.Msg
 	NamedDNSResponses                   map[string]*dns.Msg
 	DestinationAddressMatchFromResponse bool
@@ -110,6 +109,7 @@ type InboundContext struct {
 	FakeIP                              bool
 	PreMatch                            bool
 	DestOverride                        bool
+	ICMPEchoID                          uint16
 
 	// rule cache
 
@@ -122,6 +122,13 @@ type InboundContext struct {
 	DestinationPortMatch         bool
 	DeferredIPCIDRMatchGroups    uint8
 	IgnoreDestinationIPCIDRMatch bool
+}
+
+func (c *InboundContext) ClearResolvedAddresses() {
+	c.DestinationAddresses = nil
+	c.DialDestinationAddresses = nil
+	c.DestinationAddressesRouteOnly = false
+	c.IPVersion = 0
 }
 
 // ResolveProcessInfo upgrades a UID/package lookup only when a path matcher
@@ -214,6 +221,8 @@ func ContextForMultiplexSession(ctx context.Context) context.Context {
 		sessionContext.Outbound = metadata.Outbound
 	}
 	ctx = ContextWithDNSTransportTag(ctx, "")
+	ctx = interrupt.ContextWithIsExternalConnection(ctx, false)
+	ctx = interrupt.ContextWithIsResourceDownload(ctx, false)
 	return WithContext(ctx, &sessionContext)
 }
 

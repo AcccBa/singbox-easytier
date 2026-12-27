@@ -202,6 +202,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 			}
 			return h.legacy.DialContext(ctx, conn, destination), nil
 		}
+		if h.reuse {
+			return h.client.DialContext(adapter.ContextForMultiplexSession(ctx), destination)
+		}
 		return h.client.DialContext(ctx, destination)
 	case N.NetworkUDP:
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
@@ -424,6 +427,8 @@ func (c *quicProxyLazyPacketConn) initialize(payload []byte) {
 			_ = c.conn.SetWriteDeadline(c.writeDeadline)
 		}
 	}
+	c.readTimer.Set(time.Time{})
+	c.writeTimer.Set(time.Time{})
 	close(c.initDone)
 	c.deadlineAccess.Unlock()
 	if c.closeRequested.Load() {
@@ -497,6 +502,11 @@ func (c *quicProxyLazyPacketConn) writeError() error {
 	default:
 	}
 	select {
+	case <-c.initDone:
+		return nil
+	default:
+	}
+	select {
 	case <-c.writeTimer.Wait():
 		return os.ErrDeadlineExceeded
 	default:
@@ -555,10 +565,14 @@ func (c *quicProxyLazyPacketConn) readConn() (net.PacketConn, error) {
 	}
 	select {
 	case <-c.initDone:
-	case <-c.closed:
-		return nil, net.ErrClosed
-	case <-c.readTimer.Wait():
-		return nil, os.ErrDeadlineExceeded
+	default:
+		select {
+		case <-c.initDone:
+		case <-c.closed:
+			return nil, net.ErrClosed
+		case <-c.readTimer.Wait():
+			return nil, os.ErrDeadlineExceeded
+		}
 	}
 	select {
 	case <-c.closed:
@@ -644,6 +658,8 @@ func (c *quicProxyLazyPacketConn) Close() error {
 	c.cancel()
 	c.deadlineAccess.Lock()
 	initializing := c.initializing
+	c.readTimer.Set(time.Time{})
+	c.writeTimer.Set(time.Time{})
 	c.deadlineAccess.Unlock()
 	if initializing != nil {
 		_ = initializing.Close()

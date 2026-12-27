@@ -63,9 +63,10 @@ type ProviderLocalOptions struct {
 	Path        string                     `json:"path"`
 	HealthCheck ProviderHealthCheckOptions `json:"health_check,omitempty"`
 
-	OverrideDialer *OverrideDialerOptions `json:"override_dialer,omitempty"`
-	OverrideTLS    *OverrideTLSOptions    `json:"override_tls,omitempty"`
-	OverrideAnyTLS *OverrideAnyTLSOptions `json:"override_anytls,omitempty"`
+	OverrideDialer   *OverrideDialerOptions   `json:"override_dialer,omitempty"`
+	OverrideEndpoint *OverrideEndpointOptions `json:"override_endpoint,omitempty"`
+	OverrideTLS      *OverrideTLSOptions      `json:"override_tls,omitempty"`
+	OverrideAnyTLS   *OverrideAnyTLSOptions   `json:"override_anytls,omitempty"`
 }
 
 type ProviderRemoteOptions struct {
@@ -80,18 +81,19 @@ type ProviderRemoteOptions struct {
 	Include     *badoption.Regexp          `json:"include,omitempty"`
 	HealthCheck ProviderHealthCheckOptions `json:"health_check,omitempty"`
 
-	OverrideDialer *OverrideDialerOptions `json:"override_dialer,omitempty"`
-	OverrideTLS    *OverrideTLSOptions    `json:"override_tls,omitempty"`
-	OverrideAnyTLS *OverrideAnyTLSOptions `json:"override_anytls,omitempty"`
+	OverrideDialer   *OverrideDialerOptions   `json:"override_dialer,omitempty"`
+	OverrideEndpoint *OverrideEndpointOptions `json:"override_endpoint,omitempty"`
+	OverrideTLS      *OverrideTLSOptions      `json:"override_tls,omitempty"`
+	OverrideAnyTLS   *OverrideAnyTLSOptions   `json:"override_anytls,omitempty"`
 
 	// Deprecated: use http_client instead
-	DownloadDetour string `json:"download_detour,omitempty" reference:"outbound" schema:"omit"`
+	DownloadDetour OutboundReference `json:"download_detour,omitzero" schema:"omit"`
 }
 
 type providerRemoteOptionsSchema ProviderRemoteOptions
 
-func (o *ProviderRemoteOptions) UnmarshalJSON(content []byte) error {
-	err := json.Unmarshal(content, (*providerRemoteOptionsSchema)(o))
+func (o *ProviderRemoteOptions) UnmarshalJSONContext(ctx context.Context, content []byte) error {
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, content, (*providerRemoteOptionsSchema)(o))
 	if err != nil {
 		return err
 	}
@@ -154,11 +156,32 @@ type OverrideAnyTLSOptions struct {
 	DisableReuse   *bool   `json:"disable_reuse,omitempty"`
 }
 
+type _OverrideEndpointOptions struct {
+	OnDemand *bool `json:"on_demand,omitempty"`
+}
+
+type OverrideEndpointOptions _OverrideEndpointOptions
+
+func (o *OverrideEndpointOptions) UnmarshalJSON(content []byte) error {
+	return json.UnmarshalDisallowUnknownFields(content, (*_OverrideEndpointOptions)(o))
+}
+
+func (o OverrideEndpointOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("OverrideEndpointOptions", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[_OverrideEndpointOptions]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
+}
+
 type OverrideDialerOptions struct {
-	Detour               *string                            `json:"detour,omitempty" reference:"outbound"`
+	Detour               *OutboundReference                 `json:"detour,omitempty"`
 	BindInterface        *string                            `json:"bind_interface,omitempty"`
-	Inet4BindAddress     *badoption.Addr                    `json:"inet4_bind_address,omitempty"`
-	Inet6BindAddress     *badoption.Addr                    `json:"inet6_bind_address,omitempty"`
+	Inet4BindAddress     *BindAddress                       `json:"inet4_bind_address,omitempty"`
+	Inet6BindAddress     *BindAddress                       `json:"inet6_bind_address,omitempty"`
 	ProtectPath          *string                            `json:"protect_path,omitempty"`
 	RoutingMark          *FwMark                            `json:"routing_mark,omitempty"`
 	ReuseAddr            *bool                              `json:"reuse_addr,omitempty"`
@@ -182,7 +205,7 @@ type OverrideDialerOptions struct {
 	DomainStrategy *DomainStrategy `json:"domain_strategy,omitempty" schema:"omit"`
 }
 
-type OverrideTLSOptions struct {
+type _OverrideTLSOptions struct {
 	Enabled                    *bool                                `json:"enabled,omitempty"`
 	DisableSNI                 *bool                                `json:"disable_sni,omitempty"`
 	ServerName                 *string                              `json:"server_name,omitempty"`
@@ -201,14 +224,54 @@ type OverrideTLSOptions struct {
 	ClientKey                  *badoption.Listable[string]          `json:"client_key,omitempty"`
 	ClientKeyPath              *string                              `json:"client_key_path,omitempty"`
 	CertificatePinSHA256       *string                              `json:"certificate_pin_sha256,omitempty"`
-	Fragment                   *bool                                `json:"fragment,omitempty"`
+	Fragment                   *TLSFragment                         `json:"fragment,omitempty"`
 	FragmentFallbackDelay      *badoption.Duration                  `json:"fragment_fallback_delay,omitempty"`
-	RecordFragment             *bool                                `json:"record_fragment,omitempty"`
 	KernelTx                   *bool                                `json:"kernel_tx,omitempty"`
 	KernelRx                   *bool                                `json:"kernel_rx,omitempty"`
 	ECH                        *OverrideECHOptions                  `json:"ech,omitempty"`
 	UTLS                       *OverrideUTLSOptions                 `json:"utls,omitempty"`
 	Reality                    *OverrideRealityOptions              `json:"reality,omitempty"`
+}
+
+type OverrideTLSOptions _OverrideTLSOptions
+
+func (o *OverrideTLSOptions) UnmarshalJSONContext(ctx context.Context, data []byte) error {
+	options := struct {
+		*_OverrideTLSOptions
+		RecordFragment *bool `json:"record_fragment,omitempty"`
+	}{_OverrideTLSOptions: (*_OverrideTLSOptions)(o)}
+	err := json.UnmarshalContextDisallowUnknownFields(ctx, data, &options)
+	if err != nil {
+		return err
+	}
+	if options.RecordFragment != nil {
+		if *options.RecordFragment {
+			var fragment TLSFragment
+			if o.Fragment != nil {
+				fragment = *o.Fragment
+			}
+			err = fragment.mergeRecordFragment(ctx, true, "")
+			if err != nil {
+				return err
+			}
+			o.Fragment = &fragment
+		} else if o.Fragment == nil {
+			var disabled TLSFragment
+			o.Fragment = &disabled
+		}
+	}
+	return nil
+}
+
+func (o OverrideTLSOptions) DescribeSchema(builder schema.Builder) (*schema.Node, error) {
+	return builder.Define("OverrideTLSOptions", func() (*schema.Node, error) {
+		node := schema.StrictObject()
+		err := builder.FlattenStruct(node, reflect.TypeFor[OverrideTLSOptions]())
+		if err != nil {
+			return nil, err
+		}
+		return node, nil
+	})
 }
 
 type OverrideECHOptions struct {

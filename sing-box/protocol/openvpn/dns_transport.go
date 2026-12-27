@@ -8,11 +8,11 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/badhttp"
 	boxTLS "github.com/sagernet/sing-box/common/tls"
 	C "github.com/sagernet/sing-box/constant"
 	boxDNS "github.com/sagernet/sing-box/dns"
@@ -28,7 +28,6 @@ import (
 	"github.com/sagernet/sing/service"
 
 	mDNS "github.com/miekg/dns"
-	"golang.org/x/net/http2"
 )
 
 func RegisterDNSTransport(registry *boxDNS.TransportRegistry) {
@@ -43,8 +42,10 @@ type DNSTransport struct {
 	acceptDefaultResolvers bool
 	acceptSearchDomain     bool
 	endpointManager        adapter.EndpointManager
+	endpoint               *ClientEndpoint
 	dialer                 N.Dialer
 	updateAccess           sync.Mutex
+	policyAccess           sync.Mutex
 	access                 sync.RWMutex
 	closed                 bool
 	routes                 map[string][]adapter.DNSTransport
@@ -81,6 +82,7 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	if !isOpenVPN {
 		return E.New("endpoint is not an OpenVPN client: ", t.endpointTag)
 	}
+	t.endpoint = endpoint
 	t.dialer = endpoint
 	scope.Add(func() error {
 		t.updateAccess.Lock()
@@ -110,11 +112,12 @@ func (t *DNSTransport) Start(stage adapter.StartStage, scope *adapter.Scope) err
 	return nil
 }
 
-func (t *DNSTransport) onReconfiguration(configuration ovpntransport.Configuration) {
+func (t *DNSTransport) onReconfiguration(configuration ovpntransport.Configuration) error {
 	err := t.updateResolvers(configuration)
 	if err != nil && !E.IsClosed(err) {
 		t.logger.Error(E.Cause(err, "update DNS resolvers"))
 	}
+	return err
 }
 
 func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration) error {
@@ -205,6 +208,7 @@ func (t *DNSTransport) updateResolvers(configuration ovpntransport.Configuration
 	t.defaultResolvers = defaultResolvers
 	t.resolverScope = resolverScope
 	t.access.Unlock()
+	t.syncKeepIdleConnections()
 	var closeErr error
 	if oldResolverScope != nil {
 		closeErr = oldResolverScope.Close()
@@ -269,19 +273,17 @@ func (t *DNSTransport) createResolver(server ovpntransport.DNSServer, address ne
 	tlsConfig, err := boxTLS.NewClient(t.ctx, t.logger, serverName, option.OutboundTLSOptions{
 		Enabled:    true,
 		ServerName: serverName,
-		ALPN:       []string{http2.NextProtoTLS, "http/1.1"},
+		ALPN:       []string{"h2", "http/1.1"},
 	})
 	if err != nil {
 		return nil, err
 	}
-	host := serverName
-	if port != 443 {
-		host = net.JoinHostPort(host, strconv.Itoa(int(port)))
-	} else if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	destination := &url.URL{Scheme: "https", Host: host, Path: "/dns-query"}
+	destination := &url.URL{Scheme: "https", Host: badhttp.FormatHostPort(serverName, port, 443), Path: "/dns-query"}
 	return dnsTransport.NewHTTPSRaw(t.TransportAdapter, t.logger, t.dialer, destination, http.MethodPost, http.Header{}, M.SocksaddrFrom(address.Addr(), port), tlsConfig), nil
+}
+
+func (t *DNSTransport) References() ([]string, []string) {
+	return []string{t.endpointTag}, nil
 }
 
 func (t *DNSTransport) Reset() {
@@ -290,6 +292,23 @@ func (t *DNSTransport) Reset() {
 	t.access.RUnlock()
 	for _, resolver := range resolvers {
 		resolver.Reset()
+	}
+}
+
+func (t *DNSTransport) syncKeepIdleConnections() {
+	t.policyAccess.Lock()
+	defer t.policyAccess.Unlock()
+	if t.endpoint == nil || !t.endpoint.onDemand {
+		return
+	}
+	keep := t.endpoint.onDemandCtrl.KeepIdle()
+	t.access.RLock()
+	resolvers := t.collectResolversLocked()
+	t.access.RUnlock()
+	for _, resolver := range resolvers {
+		if keeper, ok := resolver.(adapter.IdleConnectionKeeper); ok {
+			keeper.SetKeepIdleConnections(keep)
+		}
 	}
 }
 
@@ -321,16 +340,7 @@ func (t *DNSTransport) PreferredDomain(domain string) bool {
 }
 
 func (t *DNSTransport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
-	done := make(chan struct{})
-	var response *mDNS.Msg
-	var err error
-	t.ExchangeAsync(ctx, message, func(callbackResponse *mDNS.Msg, callbackErr error) {
-		response = callbackResponse
-		err = callbackErr
-		close(done)
-	})
-	<-done
-	return response, err
+	return dnsTransport.ExchangeSync(ctx, t, message)
 }
 
 func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
@@ -338,73 +348,74 @@ func (t *DNSTransport) ExchangeAsync(ctx context.Context, message *mDNS.Msg, cal
 		callback(nil, os.ErrInvalid)
 		return
 	}
-	t.access.RLock()
-	searchDomains := slices.Clone(t.searchDomains)
-	t.access.RUnlock()
-	if t.acceptSearchDomain && len(searchDomains) > 0 && mDNS.CountLabel(message.Question[0].Name) == 1 {
-		t.exchangeWithSearchDomains(ctx, message, searchDomains, callback)
+	if t.endpoint != nil && t.endpoint.onDemand {
+		release, ok := t.endpoint.onDemandCtrl.TryAcquire()
+		if !ok || !t.endpoint.readyForDNS() || !t.endpoint.client.Ready() {
+			go func() {
+				if !ok {
+					var acquireErr error
+					release, acquireErr = t.endpoint.onDemandCtrl.Acquire(ctx)
+					if acquireErr != nil {
+						callback(nil, acquireErr)
+						return
+					}
+				}
+				if !t.endpoint.readyForDNS() || !t.endpoint.client.Ready() {
+					if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+						release()
+						callback(nil, err)
+						return
+					}
+				}
+				t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+					release()
+					callback(response, err)
+				})
+			}()
+			return
+		}
+		t.exchangeReadyAsync(ctx, message, func(response *mDNS.Msg, err error) {
+			release()
+			callback(response, err)
+		})
 		return
 	}
-	t.exchangeOnce(ctx, message, t.acceptDefaultResolvers, callback)
-}
-
-func (t *DNSTransport) exchangeWithSearchDomains(ctx context.Context, message *mDNS.Msg, searchDomains []string, callback func(response *mDNS.Msg, err error)) {
-	originalQuestion := message.Question[0]
-	singleLabel := strings.TrimSuffix(originalQuestion.Name, ".")
-	exchangers := make([]dnsTransport.AsyncExchanger, 0, len(searchDomains)+1)
-	for _, searchDomain := range searchDomains {
-		expandedName := singleLabel + "." + searchDomain
-		exchangers = append(exchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
-			question := originalQuestion
-			question.Name = expandedName
-			rewritten := *message
-			rewritten.Question = []mDNS.Question{question}
-			t.exchangeOnce(exchangeCtx, &rewritten, false, func(response *mDNS.Msg, err error) {
-				if err == nil {
-					restoreOpenVPNOriginalQuestion(response, expandedName, originalQuestion)
-				}
-				exchangeCallback(response, err)
-			})
-		})
+	if t.endpoint != nil && (!t.endpoint.readyForDNS() || !t.endpoint.client.Ready()) {
+		go func() {
+			if err := t.endpoint.waitReadyForDNS(ctx); err != nil {
+				callback(nil, err)
+				return
+			}
+			t.exchangeReadyAsync(ctx, message, callback)
+		}()
+		return
 	}
-	exchangers = append(exchangers, func(exchangeCtx context.Context, exchangeCallback func(response *mDNS.Msg, err error)) {
-		t.exchangeOnce(exchangeCtx, message, t.acceptDefaultResolvers, exchangeCallback)
-	})
-	dnsTransport.ExchangeSequential(ctx, exchangers, func(response *mDNS.Msg, err error) bool {
-		return err == nil && response.Rcode != mDNS.RcodeNameError
-	}, callback)
+	t.exchangeReadyAsync(ctx, message, callback)
 }
 
-func (t *DNSTransport) exchangeOnce(ctx context.Context, message *mDNS.Msg, allowDefaultResolvers bool, callback func(response *mDNS.Msg, err error)) {
-	question := message.Question[0]
+func (t *DNSTransport) exchangeReadyAsync(ctx context.Context, message *mDNS.Msg, callback func(response *mDNS.Msg, err error)) {
+	var searchDomains []string
+	if t.acceptSearchDomain {
+		searchDomains = t.SearchDomains()
+	}
+	dnsTransport.ExchangeWithSearchDomains(ctx, message, searchDomains, t.selectResolvers, callback)
+}
+
+func (t *DNSTransport) selectResolvers(name string, expanded bool) []adapter.DNSTransport {
 	t.access.RLock()
+	defer t.access.RUnlock()
 	var matchedResolvers []adapter.DNSTransport
 	matchedLength := -1
 	for route, resolvers := range t.routes {
-		if openVPNDomainMatches(route, question.Name) && len(route) > matchedLength {
+		if len(route) > matchedLength && openVPNDomainMatches(route, name) {
 			matchedLength = len(route)
 			matchedResolvers = resolvers
 		}
 	}
-	defaultResolvers := slices.Clone(t.defaultResolvers)
-	t.access.RUnlock()
-	if len(matchedResolvers) > 0 {
-		dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers(matchedResolvers, message), nil, callback)
-		return
+	if len(matchedResolvers) == 0 && !expanded && t.acceptDefaultResolvers {
+		return t.defaultResolvers
 	}
-	if allowDefaultResolvers && len(defaultResolvers) > 0 {
-		dnsTransport.ExchangeSequential(ctx, openVPNResolverExchangers(defaultResolvers, message), nil, callback)
-		return
-	}
-	callback(nil, boxDNS.RcodeNameError)
-}
-
-func openVPNResolverExchangers(resolvers []adapter.DNSTransport, message *mDNS.Msg) []dnsTransport.AsyncExchanger {
-	return common.Map(resolvers, func(resolver adapter.DNSTransport) dnsTransport.AsyncExchanger {
-		return func(ctx context.Context, callback func(response *mDNS.Msg, err error)) {
-			resolver.ExchangeAsync(ctx, message, callback)
-		}
-	})
+	return matchedResolvers
 }
 
 func (t *DNSTransport) collectResolversLocked() []adapter.DNSTransport {
@@ -437,15 +448,6 @@ func normalizeOpenVPNDomains(domains []string) []string {
 		}
 	}
 	return normalized
-}
-
-func restoreOpenVPNOriginalQuestion(response *mDNS.Msg, expandedName string, originalQuestion mDNS.Question) {
-	response.Question = []mDNS.Question{originalQuestion}
-	for _, resourceRecord := range response.Answer {
-		if strings.EqualFold(resourceRecord.Header().Name, expandedName) {
-			resourceRecord.Header().Name = originalQuestion.Name
-		}
-	}
 }
 
 var (

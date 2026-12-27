@@ -173,7 +173,9 @@ func (a *Adapter) UpdateGroups() {
 	}
 	a.callbackAccess.Unlock()
 	for _, callback := range callbacks {
-		callback(a.providerTag)
+		if err := callback(a.providerTag); err != nil {
+			a.logger.Error(E.Cause(err, "update outbound group"))
+		}
 	}
 }
 
@@ -231,8 +233,28 @@ func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 	}
 	defer a.checking.Store(false)
 	outbounds := a.Outbounds()
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
-	var resultAccess sync.Mutex
+	if len(outbounds) == 0 {
+		return result, nil
+	}
+	batchCtx, cancelBatch := context.WithCancel(a.ctx)
+	defer cancelBatch()
+	if ctx != nil && ctx != a.ctx {
+		if ctx.Err() != nil {
+			cancelBatch()
+		} else {
+			stopCancel := context.AfterFunc(ctx, cancelBatch)
+			defer stopCancel()
+		}
+	}
+	if batchCtx.Err() != nil {
+		return result, nil
+	}
+	b, _ := batch.New(batchCtx, batch.WithConcurrencyNum[any](10))
+	var (
+		resultAccess sync.Mutex
+		stored       = make(map[string]*adapter.URLTestHistory)
+		deleted      []string
+	)
 	checked := make(map[string]bool)
 	for _, detour := range outbounds {
 		tag := detour.Tag()
@@ -241,26 +263,41 @@ func (a *Adapter) healthcheck(ctx context.Context) (map[string]uint16, error) {
 		}
 		checked[tag] = true
 		b.Go(tag, func() (any, error) {
-			ctx, cancel := context.WithTimeout(a.ctx, a.timeout)
-			defer cancel()
-			t, err := urltest.URLTest(ctx, a.link, detour)
+			if batchCtx.Err() != nil {
+				return nil, nil
+			}
+			probeCtx, cancelProbe := context.WithTimeout(batchCtx, a.timeout)
+			defer cancelProbe()
+			t, err := urltest.URLTest(probeCtx, a.link, detour)
 			if err != nil {
+				if batchCtx.Err() != nil {
+					return nil, nil
+				}
 				a.logger.Debug("outbound ", tag, " unavailable: ", err)
-				a.history.DeleteURLTestHistory(tag)
+				resultAccess.Lock()
+				deleted = append(deleted, tag)
+				resultAccess.Unlock()
 			} else {
 				a.logger.Debug("outbound ", tag, " available: ", t, "ms")
-				a.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+				history := &adapter.URLTestHistory{
 					Time:  time.Now(),
 					Delay: t,
-				})
+				}
 				resultAccess.Lock()
 				result[tag] = t
+				stored[tag] = history
 				resultAccess.Unlock()
 			}
 			return nil, nil
 		})
 	}
 	b.Wait()
+	a.workerAccess.Lock()
+	if !a.closed && a.ctx.Err() == nil && a.history != nil && (len(stored) > 0 || len(deleted) > 0) {
+		a.history.UpdateURLTestHistory(stored, deleted)
+		a.history.NotifyUpdated()
+	}
+	a.workerAccess.Unlock()
 	return result, nil
 }
 
@@ -281,8 +318,8 @@ func (a *Adapter) RewriteDetourForProvider(opts []option.Outbound, endpointOpts 
 	for _, opt := range opts {
 		if dialerWrapper, ok := opt.Options.(option.DialerOptionsWrapper); ok {
 			dialerOptions := dialerWrapper.TakeDialerOptions()
-			if newDetour, found := tagMapping[dialerOptions.Detour]; found {
-				dialerOptions.Detour = newDetour
+			if newDetour, found := tagMapping[dialerOptions.Detour.Tag]; found {
+				dialerOptions.Detour.Tag = newDetour
 				dialerWrapper.ReplaceDialerOptions(dialerOptions)
 			}
 		}
@@ -306,9 +343,18 @@ func (a *Adapter) RewriteDetourForProviderEndpoints(opts []option.Endpoint, outb
 	for _, opt := range opts {
 		if dialerWrapper, ok := opt.Options.(option.DialerOptionsWrapper); ok {
 			dialerOptions := dialerWrapper.TakeDialerOptions()
-			if newDetour, found := tagMapping[dialerOptions.Detour]; found {
-				dialerOptions.Detour = newDetour
+			if newDetour, found := tagMapping[dialerOptions.Detour.Tag]; found {
+				dialerOptions.Detour.Tag = newDetour
 				dialerWrapper.ReplaceDialerOptions(dialerOptions)
+			}
+		}
+		if tsOptions, ok := opt.Options.(*option.TailscaleEndpointOptions); ok && tsOptions != nil {
+			for _, nested := range []*option.DialerOptions{tsOptions.DERPDialer, tsOptions.WireGuardDialer} {
+				if nested != nil {
+					if newDetour, found := tagMapping[nested.Detour.Tag]; found {
+						nested.Detour.Tag = newDetour
+					}
+				}
 			}
 		}
 	}
@@ -354,26 +400,6 @@ func (a *Adapter) removeUselessEndpoints(newTags []string) {
 			}
 		}
 	}
-}
-
-func (a *Adapter) activeOutboundTags() map[string]bool {
-	a.outboundsAccess.RLock()
-	defer a.outboundsAccess.RUnlock()
-	tags := make(map[string]bool, len(a.outbounds))
-	for _, outbound := range a.outbounds {
-		tags[outbound.Tag()] = true
-	}
-	return tags
-}
-
-func (a *Adapter) activeEndpointTags() map[string]bool {
-	a.outboundsAccess.RLock()
-	defer a.outboundsAccess.RUnlock()
-	tags := make(map[string]bool, len(a.endpoints))
-	for _, endpoint := range a.endpoints {
-		tags[endpoint.Tag()] = true
-	}
-	return tags
 }
 
 func (a *Adapter) removeUseless(newTags []string) {

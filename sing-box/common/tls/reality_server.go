@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net"
 	"time"
 
@@ -29,6 +30,7 @@ type RealityServerConfig struct {
 	config           *utls.RealityConfig
 	handshakeTimeout time.Duration
 	rejectUnknownSNI bool
+	serverNames      map[string]bool
 }
 
 func NewRealityServer(ctx context.Context, logger log.ContextLogger, options option.InboundTLSOptions) (ServerConfig, error) {
@@ -80,8 +82,15 @@ func NewRealityServer(ctx context.Context, logger log.ContextLogger, options opt
 	if len(options.CurvePreferences) > 0 {
 		return nil, E.New("curve preferences is unavailable in reality")
 	}
-	if len(options.Certificate) > 0 || options.CertificatePath != "" || len(options.ClientCertificatePublicKeySHA256) > 0 {
+	if len(options.Certificate) > 0 || options.CertificatePath != "" {
 		return nil, E.New("certificate is unavailable in reality")
+	}
+	if tls.ClientAuthType(options.ClientAuthentication) != tls.NoClientCert ||
+		len(options.ClientCertificate) > 0 ||
+		len(options.ClientCertificatePath) > 0 ||
+		len(options.ClientCertificateSHA256) > 0 ||
+		len(options.ClientCertificatePublicKeySHA256) > 0 {
+		return nil, E.New("client authentication is unavailable in reality")
 	}
 	if len(options.Key) > 0 || options.KeyPath != "" {
 		return nil, E.New("key is unavailable in reality")
@@ -96,14 +105,21 @@ func NewRealityServer(ctx context.Context, logger log.ContextLogger, options opt
 	tlsConfig.Type = N.NetworkTCP
 	tlsConfig.Dest = options.Reality.Handshake.ServerOptions.Build().String()
 
-	tlsConfig.ServerNames = make(map[string]bool)
+	serverNames := make(map[string]bool)
 	if options.ServerName != "" {
-		tlsConfig.ServerNames[options.ServerName] = true
+		serverNames[options.ServerName] = true
 	}
 	for _, name := range options.ServerNames {
 		if name != "" {
-			tlsConfig.ServerNames[name] = true
+			serverNames[name] = true
 		}
+	}
+	if len(serverNames) > 0 {
+		tlsConfig.ServerNames = maps.Clone(serverNames)
+	} else {
+		// Preserve upstream empty-key entry so unnamed/no-SNI Reality clients
+		// continue to authenticate when no explicit server names are configured.
+		tlsConfig.ServerNames = map[string]bool{"": true}
 	}
 	privateKey, err := base64.RawURLEncoding.DecodeString(options.Reality.PrivateKey)
 	if err != nil {
@@ -153,6 +169,7 @@ func NewRealityServer(ctx context.Context, logger log.ContextLogger, options opt
 		config:           &tlsConfig,
 		handshakeTimeout: handshakeTimeout,
 		rejectUnknownSNI: options.RejectUnknownSNI,
+		serverNames:      serverNames,
 	}
 	if options.KernelTx || options.KernelRx {
 		if !C.IsLinux {
@@ -219,8 +236,8 @@ func (c *RealityServerConfig) ServerHandshake(ctx context.Context, conn net.Conn
 	}
 	if c.rejectUnknownSNI {
 		sni := tlsConn.ConnectionState().ServerName
-		if len(c.config.ServerNames) > 0 {
-			if sni == "" || !c.config.ServerNames[sni] {
+		if len(c.serverNames) > 0 {
+			if sni == "" || !c.serverNames[sni] {
 				_ = tlsConn.Close()
 				return nil, E.New("unknown or missing server name")
 			}
@@ -237,6 +254,7 @@ func (c *RealityServerConfig) Clone() Config {
 		config:           c.config.Clone(),
 		handshakeTimeout: c.handshakeTimeout,
 		rejectUnknownSNI: c.rejectUnknownSNI,
+		serverNames:      maps.Clone(c.serverNames),
 	}
 }
 

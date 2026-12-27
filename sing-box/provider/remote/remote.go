@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -20,6 +21,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/provider"
 	"github.com/sagernet/sing-box/common/hash"
+	"github.com/sagernet/sing-box/common/httpclient"
 	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/experimental/deprecated"
@@ -29,7 +31,6 @@ import (
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	F "github.com/sagernet/sing/common/format"
-	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/filemanager"
 )
@@ -40,26 +41,34 @@ func RegisterProvider(registry *provider.Registry) {
 
 var _ adapter.Provider = (*ProviderRemote)(nil)
 
+const (
+	defaultProviderFetchTimeout = time.Minute
+	maxProviderResponseBytes    = 32 << 20
+)
+
 type ProviderRemote struct {
 	provider.Adapter
-	ctx              context.Context
-	fetchAccess      sync.Mutex
-	workers          sync.WaitGroup
-	cancel           context.CancelFunc
-	logger           log.ContextLogger
-	outbound         adapter.OutboundManager
-	provider         adapter.ProviderManager
-	cacheFile        adapter.CacheFile
-	httpClient       *http.Client
-	hash             hash.HashType
-	infoMu           sync.RWMutex
-	lastEtag         string
-	lastOutOpts      []option.Outbound
-	lastEPOpts       []option.Endpoint
-	lastUpdated      time.Time
-	subscriptionInfo adapter.SubscriptionInfo
-	ticker           *time.Ticker
-	updating         atomic.Bool
+	ctx                 context.Context
+	fetchAccess         sync.Mutex
+	workers             sync.WaitGroup
+	cancel              context.CancelFunc
+	logger              log.ContextLogger
+	outbound            adapter.OutboundManager
+	provider            adapter.ProviderManager
+	cacheFile           adapter.CacheFile
+	httpClient          *http.Client
+	fetchTimeout        time.Duration
+	maxResponseBytes    int64
+	hash                hash.HashType
+	infoMu              sync.RWMutex
+	lastEtag            string
+	lastRawContent      string
+	hasCachedContent    bool
+	lastUpdated         time.Time
+	hasSubscriptionInfo bool
+	subscriptionInfo    adapter.SubscriptionInfo
+	ticker              *time.Ticker
+	updating            atomic.Bool
 
 	httpClientOptions *option.HTTPClientOptions
 	downloadDetour    string
@@ -72,9 +81,10 @@ type ProviderRemote struct {
 	exclude           *regexp.Regexp
 	include           *regexp.Regexp
 
-	overrideDialer *option.OverrideDialerOptions
-	overrideTLS    *option.OverrideTLSOptions
-	overrideAnyTLS *option.OverrideAnyTLSOptions
+	overrideDialer   *option.OverrideDialerOptions
+	overrideEndpoint *option.OverrideEndpointOptions
+	overrideTLS      *option.OverrideTLSOptions
+	overrideAnyTLS   *option.OverrideAnyTLSOptions
 }
 
 func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory log.Factory, tag string, options option.ProviderRemoteOptions) (adapter.Provider, error) {
@@ -135,7 +145,7 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 	endpointMgr := service.FromContext[adapter.EndpointManager](ctx)
 	logger := logFactory.NewLogger(F.ToString("provider/remote", "[", tag, "]"))
 	url := options.URL
-	return &ProviderRemote{
+	p := &ProviderRemote{
 		Adapter:  provider.NewAdapter(ctx, router, outbound, endpointMgr, logFactory, logger, tag, C.ProviderTypeRemote, options.HealthCheck),
 		ctx:      ctx,
 		cancel:   cancel,
@@ -144,6 +154,8 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 		provider: service.FromContext[adapter.ProviderManager](ctx),
 
 		httpClientOptions: options.HTTPClient,
+		fetchTimeout:      defaultProviderFetchTimeout,
+		maxResponseBytes:  maxProviderResponseBytes,
 		url:               url,
 		urlHash:           sha256.Sum256([]byte(url)),
 		path:              path,
@@ -153,13 +165,29 @@ func NewProviderRemote(ctx context.Context, router adapter.Router, logFactory lo
 		exclude:           (*regexp.Regexp)(options.Exclude),
 		include:           (*regexp.Regexp)(options.Include),
 
-		overrideDialer: options.OverrideDialer,
-		overrideTLS:    options.OverrideTLS,
-		overrideAnyTLS: options.OverrideAnyTLS,
-
-		//nolint:staticcheck
-		downloadDetour: options.DownloadDetour,
-	}, nil
+		overrideDialer:   options.OverrideDialer,
+		overrideEndpoint: options.OverrideEndpoint,
+		overrideTLS:      options.OverrideTLS,
+		overrideAnyTLS:   options.OverrideAnyTLS,
+	}
+	//nolint:staticcheck
+	if err := adapter.BindOutboundReference(ctx, options.DownloadDetour, &p.downloadDetour); err != nil {
+		cancel()
+		return nil, err
+	}
+	if options.HTTPClient != nil {
+		if err := adapter.BindOutboundReference(ctx, options.HTTPClient.Detour, nil); err != nil {
+			cancel()
+			return nil, err
+		}
+	}
+	if options.OverrideDialer != nil && options.OverrideDialer.Detour != nil {
+		if err := adapter.BindOutboundReference(ctx, *options.OverrideDialer.Detour, nil); err != nil {
+			cancel()
+			return nil, err
+		}
+	}
+	return p, nil
 }
 
 func (s *ProviderRemote) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -185,7 +213,7 @@ func (s *ProviderRemote) StartContext(ctx context.Context, startContext *adapter
 		return E.Cause(err, "create provider http client")
 	}
 	startContext.Register(transport)
-	s.httpClient = &http.Client{Transport: transport}
+	s.httpClient = newProviderHTTPClient(transport)
 	if !loadedFromCache && !loadedFromInitialPath {
 		err = s.fetch(ctx, true)
 		if err != nil {
@@ -244,7 +272,7 @@ func (s *ProviderRemote) resolveTransport() (adapter.HTTPTransport, error) {
 		deprecated.Report(s.ctx, deprecated.OptionLegacyProviderDownloadDetour)
 		return httpClientManager.ResolveTransport(s.ctx, s.logger, option.HTTPClientOptions{
 			DialerOptions: option.DialerOptions{
-				Detour: s.downloadDetour,
+				Detour: option.OutboundReference{Tag: s.downloadDetour},
 			},
 			DisableEmptyDirectCheck: true,
 		})
@@ -263,7 +291,7 @@ func (s *ProviderRemote) updateOnce() {
 }
 
 func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
-	ctx = interrupt.ContextWithIsResourceDownload(ctx)
+	ctx = interrupt.ContextWithIsResourceDownload(ctx, true)
 	if s.updating.Swap(true) {
 		return E.New("provider is updating")
 	}
@@ -273,10 +301,10 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
-	s.logger.Debug("updating outbound provider ", s.Tag(), " from URL: ", s.url)
+	s.logger.Debug("updating outbound provider ", s.Tag(), " from ", redactURL(s.url))
 	req, err := http.NewRequest(http.MethodGet, s.url, nil)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	if s.lastEtag != "" {
 		req.Header.Set("If-None-Match", s.lastEtag)
@@ -285,9 +313,18 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	if !isStart {
 		defer s.httpClient.CloseIdleConnections()
 	}
-	resp, err := s.httpClient.Do(req.WithContext(ctx))
+	fetchTimeout := s.fetchTimeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultProviderFetchTimeout
+	}
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, fetchTimeout)
+	defer cancelFetch()
+	fetchCtx = context.WithValue(fetchCtx, providerRedirectStateKey{}, &providerRedirectState{
+		initialOrigin: req.URL,
+	})
+	resp, err := s.httpClient.Do(req.WithContext(fetchCtx))
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	defer resp.Body.Close()
 	infoStr := resp.Header.Get("subscription-userinfo")
@@ -295,35 +332,41 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotModified:
+		if !s.hasCachedContent {
+			return E.New("unexpected status: ", resp.Status)
+		}
+		now := time.Now()
+		if !hasInfo {
+			s.infoMu.RLock()
+			if s.hasSubscriptionInfo {
+				info = s.subscriptionInfo
+				hasInfo = true
+			}
+			s.infoMu.RUnlock()
+		}
+		if s.path != "" {
+			if err := s.saveCacheFile(hasInfo, info, []byte(s.lastRawContent)); err != nil {
+				return E.Cause(err, "save outbound provider cache file")
+			}
+		}
 		s.infoMu.Lock()
 		s.subscriptionInfo = info
-		s.lastUpdated = time.Now()
+		s.hasSubscriptionInfo = hasInfo
+		s.lastUpdated = now
 		s.infoMu.Unlock()
 		if s.cacheFile != nil {
 			saveSub := s.cacheFile.LoadSubscription(s.Tag())
 			if saveSub != nil {
 				if s.path != "" {
 					saveSub.Hash = s.hash
-				} else if hasInfo {
-					index := bytes.IndexByte(saveSub.Content, '\n')
-					if index != -1 {
-						saveSub.Content = append([]byte(infoStr+"\n"), saveSub.Content[index+1:]...)
-					}
+				} else {
+					saveSub.Content = encodeCachedContent(hasInfo, info, []byte(s.lastRawContent))
 				}
-				saveSub.LastUpdated = s.lastUpdated
+				saveSub.LastUpdated = now
 				saveSub.URLHash = s.urlHash[:]
 				if err := s.cacheFile.SaveSubscription(s.Tag(), saveSub); err != nil {
 					s.logger.Error("save outbound provider cache file: ", err)
 				}
-			}
-		}
-		if s.path != "" {
-			content, _ := json.Marshal(option.Options{
-				Outbounds: s.lastOutOpts,
-				Endpoints: s.lastEPOpts,
-			})
-			if err := s.saveCacheFile(hasInfo, info, content); err != nil {
-				return E.Cause(err, "save outbound provider cache file")
 			}
 		}
 		s.logger.Info("update outbound provider ", s.Tag(), ": not modified")
@@ -331,38 +374,45 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 	default:
 		return E.New("unexpected status: ", resp.Status)
 	}
-	contentRaw, err := io.ReadAll(resp.Body)
+	maxBytes := s.maxResponseBytes
+	if maxBytes <= 0 {
+		maxBytes = maxProviderResponseBytes
+	}
+	if resp.ContentLength > maxBytes {
+		return E.New("provider response too large: ", resp.ContentLength, " bytes")
+	}
+	contentRaw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return err
+		return redactURLError(err)
+	}
+	if int64(len(contentRaw)) > maxBytes {
+		return E.New("provider response exceeds limit of ", maxBytes, " bytes")
 	}
 	content, _ := parser.DecodeBase64URLSafe(string(contentRaw))
 	if !hasInfo {
 		firstLine, others := getFirstLine(content)
 		if info, hasInfo = parseInfo(firstLine); hasInfo {
-			infoStr = firstLine
 			content, _ = parser.DecodeBase64URLSafe(others)
 		}
 	}
 	if err := s.updateProviderFromContent(content); err != nil {
 		return err
 	}
+	s.lastRawContent = content
+	s.hasCachedContent = true
 	s.UpdateGroups()
 	s.infoMu.Lock()
 	s.lastEtag = resp.Header.Get("Etag")
 	s.subscriptionInfo = info
+	s.hasSubscriptionInfo = hasInfo
 	s.lastUpdated = time.Now()
 	s.infoMu.Unlock()
 	if s.path != "" || s.cacheFile != nil {
-		content, _ := json.Marshal(option.Options{
-			Outbounds: s.lastOutOpts,
-			Endpoints: s.lastEPOpts,
-		})
+		rawBytes := []byte(content)
 		if s.path != "" {
-			if err = s.saveCacheFile(hasInfo, info, content); err != nil {
+			if err = s.saveCacheFile(hasInfo, info, rawBytes); err != nil {
 				return E.Cause(err, "save outbound provider cache file")
 			}
-		} else if hasInfo {
-			content = append([]byte(infoStr+"\n"), content...)
 		}
 		if s.cacheFile != nil {
 			saveSub := &adapter.SavedBinary{
@@ -373,7 +423,7 @@ func (s *ProviderRemote) fetch(ctx context.Context, isStart bool) error {
 			if s.path != "" {
 				saveSub.Hash = s.hash
 			} else {
-				saveSub.Content = content
+				saveSub.Content = encodeCachedContent(hasInfo, info, rawBytes)
 			}
 			if err = s.cacheFile.SaveSubscription(s.Tag(), saveSub); err != nil {
 				s.logger.Error("save outbound provider cache file: ", err)
@@ -439,11 +489,19 @@ func (s *ProviderRemote) loadCacheFile() (bool, error) {
 	} else {
 		return false, nil
 	}
-	if err := s.loadFromContent(content); err != nil {
+	isRaw, err := s.loadFromContent(content)
+	if err != nil {
 		return false, err
 	}
 	s.UpdateGroups()
-	s.lastUpdated, s.lastEtag = lastUpdated, lastEtag
+	if isRaw {
+		s.lastUpdated, s.lastEtag = lastUpdated, lastEtag
+	} else {
+		// Legacy processed cache lacks raw subscription bytes; force an
+		// unconditional refresh so updated overrides/filters replace it.
+		s.lastUpdated = time.Time{}
+		s.lastEtag = ""
+	}
 	return true, nil
 }
 
@@ -452,41 +510,128 @@ func (s *ProviderRemote) loadInitialPath() error {
 	if err != nil {
 		return err
 	}
-	content := s.decodeContent(contentRaw)
+	content, _ := s.decodeContent(contentRaw)
 	err = s.updateProviderFromContent(content)
 	if err != nil {
 		return err
 	}
+	s.lastRawContent = content
+	s.hasCachedContent = true
 	s.UpdateGroups()
 	return nil
 }
 
-func (s *ProviderRemote) loadFromContent(contentRaw []byte) error {
-	content := s.decodeContent(contentRaw)
-	outboundOpts, endpointOpts, err := parser.ParseBoxSubscription(s.ctx, content)
-	if err != nil {
-		return err
+func (s *ProviderRemote) loadFromContent(contentRaw []byte) (bool, error) {
+	content, isRaw := s.decodeContent(contentRaw)
+	if err := s.updateProviderFromContent(content); err != nil {
+		return false, err
 	}
-	updateErr := s.UpdateNodes(outboundOpts, endpointOpts)
-	s.UpdateGroups()
-	if updateErr != nil {
-		return updateErr
-	}
-	s.lastOutOpts = outboundOpts
-	s.lastEPOpts = endpointOpts
-	return nil
+	s.lastRawContent = content
+	s.hasCachedContent = true
+	return isRaw, nil
 }
 
-func (s *ProviderRemote) decodeContent(contentRaw []byte) string {
+type providerRedirectStateKey struct{}
+
+type providerRedirectState struct {
+	initialOrigin *url.URL
+	crossOrigin   atomic.Bool
+}
+
+type providerRedirectTransport struct {
+	base http.RoundTripper
+}
+
+func (t *providerRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if state, ok := req.Context().Value(providerRedirectStateKey{}).(*providerRedirectState); ok && state != nil {
+		if state.crossOrigin.Load() || !sameOrigin(state.initialOrigin, req.URL) {
+			state.crossOrigin.Store(true)
+			req = req.Clone(httpclient.ContextWithSkipManagedHeaders(req.Context()))
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Referer")
+			req.Host = ""
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+func (t *providerRedirectTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+func newProviderHTTPClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{
+		Transport: &providerRedirectTransport{base: transport},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// Never send Referer across redirects so subscription path/query tokens are not leaked.
+			req.Header.Del("Referer")
+			if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+				if state, ok := req.Context().Value(providerRedirectStateKey{}).(*providerRedirectState); ok && state != nil {
+					state.crossOrigin.Store(true)
+				}
+				req.Header.Del("Authorization")
+				req.Header.Del("Proxy-Authorization")
+				req.Header.Del("Cookie")
+				req.Host = ""
+			}
+			return nil
+		},
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectiveURLPort(a) == effectiveURLPort(b)
+}
+
+func effectiveURLPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+const rawCacheHeader = "# sing-box-provider-raw: v1"
+
+func (s *ProviderRemote) decodeContent(contentRaw []byte) (string, bool) {
 	content, _ := parser.DecodeBase64URLSafe(string(contentRaw))
+	isRaw := false
 	firstLine, others := getFirstLine(content)
+	if firstLine == rawCacheHeader {
+		isRaw = true
+		content = others
+		firstLine, others = getFirstLine(content)
+	}
 	if info, ok := parseInfo(firstLine); ok {
 		s.infoMu.Lock()
 		s.subscriptionInfo = info
+		s.hasSubscriptionInfo = true
 		s.infoMu.Unlock()
 		content, _ = parser.DecodeBase64URLSafe(others)
 	}
-	return content
+	return content, isRaw
 }
 
 func pathExists(ctx context.Context, path string) (bool, error) {
@@ -531,32 +676,107 @@ func (s *ProviderRemote) loopUpdate() {
 	}
 }
 
-func (s *ProviderRemote) saveCacheFile(hasInfo bool, info adapter.SubscriptionInfo, contentRaw []byte) error {
-	content := contentRaw
+func encodeCachedContent(hasInfo bool, info adapter.SubscriptionInfo, contentRaw []byte) []byte {
+	var prefix strings.Builder
+	prefix.WriteString(rawCacheHeader)
+	prefix.WriteByte('\n')
 	if hasInfo {
-		infoStr := fmt.Sprint(
-			"# upload=", info.Upload,
-			"; download=", info.Download,
-			"; total=", info.Total,
-			"; expire=", info.Expire,
-			";")
-		content = append([]byte(infoStr+"\n"), content...)
+		fmt.Fprintf(
+			&prefix,
+			"# upload=%d; download=%d; total=%d; expire=%d;\n",
+			info.Upload,
+			info.Download,
+			info.Total,
+			info.Expire,
+		)
 	}
-	dir := filepath.Dir(s.path)
-	err := filemanager.MkdirAll(s.ctx, dir, 0o755)
-	if err != nil {
+	return append([]byte(prefix.String()), contentRaw...)
+}
+
+func (s *ProviderRemote) saveCacheFile(hasInfo bool, info adapter.SubscriptionInfo, contentRaw []byte) error {
+	content := encodeCachedContent(hasInfo, info, contentRaw)
+	if err := filemanager.MkdirAll(s.ctx, filepath.Dir(s.path), 0o755); err != nil {
 		return err
 	}
-	err = filemanager.WriteFile(s.ctx, s.path, content, 0o666)
-	if err != nil {
+	if err := filemanager.WriteFileAtomic(s.ctx, s.path, content, 0o600); err != nil {
 		return err
 	}
 	s.hash = hash.MakeHash(content)
 	return nil
 }
 
+var rawURLPattern = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"<>]+`)
+
+type redactedError struct {
+	message string
+	orig    error
+}
+
+func (e *redactedError) Error() string {
+	return e.message
+}
+
+func (e *redactedError) Is(target error) bool {
+	return errors.Is(e.orig, target)
+}
+
+func redactErrorString(message string) string {
+	if strings.Contains(message, "failed to parse Location header") {
+		return "failed to parse redirect Location header"
+	}
+	if strings.Contains(message, "malformed MIME header") {
+		return "malformed HTTP response header"
+	}
+	return rawURLPattern.ReplaceAllStringFunc(message, redactURL)
+}
+
+func redactURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "<redacted>"
+	}
+	redacted := parsed.Scheme + "://" + parsed.Host
+	if parsed.Path != "" && parsed.Path != "/" {
+		redacted += "/<redacted>"
+	}
+	return redacted
+}
+
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if urlErr, ok := err.(*url.Error); ok {
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: redactURL(urlErr.URL),
+			Err: redactURLError(urlErr.Err),
+		}
+	}
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		redactedInner := &url.Error{
+			Op:  urlErr.Op,
+			URL: redactURL(urlErr.URL),
+			Err: redactURLError(urlErr.Err),
+		}
+		return &redactedError{
+			message: redactedInner.Error(),
+			orig:    err,
+		}
+	}
+	msg := err.Error()
+	sanitized := redactErrorString(msg)
+	if sanitized == msg {
+		return err
+	}
+	return &redactedError{
+		message: sanitized,
+		orig:    err,
+	}
+}
+
 func (s *ProviderRemote) updateProviderFromContent(content string) error {
-	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, content, s.overrideDialer, s.overrideTLS, s.overrideAnyTLS, s.Tag())
+	outboundOpts, endpointOpts, err := parser.ParseSubscription(s.ctx, content, s.overrideDialer, s.overrideTLS, s.overrideAnyTLS, s.overrideEndpoint, s.Tag())
 	if err != nil {
 		return err
 	}
@@ -571,8 +791,6 @@ func (s *ProviderRemote) updateProviderFromContent(content string) error {
 	if updateErr != nil {
 		return updateErr
 	}
-	s.lastOutOpts = outboundOpts
-	s.lastEPOpts = endpointOpts
 	return nil
 }
 
