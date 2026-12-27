@@ -80,7 +80,11 @@ require (
 	howett.net/plist v1.0.1
 )
 
-require github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
+require (
+	github.com/cilium/ebpf v0.22.1-0.20261119135504-862b60f0fc93 // indirect
+	github.com/easytier/easytier/easytier-go v0.0.0-20261223115553-2d5d1c9ee853 // indirect
+	github.com/metacubex/wazero v0.0.0-20260628025728-9ae6bdcf2a7d // indirect
+)
 
 replace (
 	github.com/CHIZI-0618/sing-ebpf => github.com/reF1nd/sing-ebpf v0.1.0-beta.8
