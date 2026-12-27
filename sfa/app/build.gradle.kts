@@ -94,7 +94,13 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            // 本仓补丁（2026-12-27 重新落地）：CI 不传 LOCAL_PROPERTIES 时交**未签名** release 包，
+            // 签名只在 environment sign-gate 内用真 key 完成（密钥不进普通 job）。
+            // 上游 beta.6 把这里改成无条件 signingConfig，会让 apk.yml 在 :app:packageOtherRelease
+            // 因空 KEYSTORE_PASS 读 app/release.keystore 失败（KeytoolException: password incorrect）。
+            if (getProps("KEYSTORE_PASS").isNotEmpty()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             vcsInfo.include = false
         }
     }
