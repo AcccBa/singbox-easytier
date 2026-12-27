@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -75,6 +76,8 @@ import io.nekohasekai.sfa.compose.model.Group
 import io.nekohasekai.sfa.compose.model.GroupItem
 import io.nekohasekai.sfa.compose.screen.dashboard.groups.GroupsUiState
 import io.nekohasekai.sfa.compose.screen.dashboard.groups.GroupsViewModel
+import io.nekohasekai.sfa.compose.theme.LocalStatusColors
+import io.nekohasekai.sfa.compose.theme.StatusColors
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
 import io.nekohasekai.sfa.compose.util.rememberSheetDismissFromContentOnlyIfGestureStartedAtTopModifier
@@ -88,7 +91,7 @@ fun GroupsCard(
     commandClient: CommandClient? = null,
     viewModel: GroupsViewModel? = null,
     showTopBar: Boolean = false,
-    listHeaderContent: (@Composable () -> Unit)? = null,
+    listHeaderContent: (@Composable (hasGroups: Boolean, allCollapsed: Boolean) -> Unit)? = null,
     asSheet: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -202,7 +205,7 @@ private fun GroupsCardContent(
     onItemSelected: (String, String) -> Unit,
     onUrlTest: (String) -> Unit,
     onItemUrlTest: (String) -> Unit,
-    listHeaderContent: (@Composable () -> Unit)? = null,
+    listHeaderContent: (@Composable (hasGroups: Boolean, allCollapsed: Boolean) -> Unit)? = null,
     asSheet: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -238,7 +241,7 @@ private fun GroupsCardContent(
     ) {
         if (listHeaderContent != null) {
             item(key = "groups_list_header") {
-                listHeaderContent()
+                listHeaderContent(uiState.groups.isNotEmpty(), uiState.expandedGroups.isEmpty())
             }
         }
 
@@ -259,51 +262,51 @@ private fun GroupsCardContent(
 
             else -> {
                 uiState.groups.forEach { group ->
-                    val isExpanded = uiState.expandedGroups.contains(group.tag)
+                    val groupTag = group.tag
+                    val isExpanded = uiState.expandedGroups.contains(groupTag)
                     val headerContent: @Composable (Modifier) -> Unit = { headerModifier ->
                         GroupHeader(
-                            group = group,
+                            tag = groupTag,
+                            displayType = group.displayType,
+                            itemCount = group.items.size,
                             isExpanded = isExpanded,
-                            isTesting = uiState.testingGroups.contains(group.tag),
-                            onToggleExpanded = { onToggleExpanded(group.tag) },
-                            onUrlTest = { onUrlTest(group.tag) },
+                            isTesting = uiState.testingGroups.contains(groupTag),
+                            onToggleExpanded = { onToggleExpanded(groupTag) },
+                            onUrlTest = { onUrlTest(groupTag) },
                             modifier = headerModifier,
                         )
                     }
                     if (isExpanded) {
-                        stickyHeader(key = "header:${group.tag}", contentType = "GroupHeader") {
+                        stickyHeader(key = "header:$groupTag", contentType = "GroupHeader") {
                             headerContent(Modifier.animateItem())
                         }
+                        val rowCount = (group.items.size + 1) / 2
+                        items(
+                            count = rowCount,
+                            key = { index -> "row:$groupTag:${group.items[index * 2].tag}" },
+                            contentType = { "GroupItemRow" },
+                        ) { index ->
+                            GroupItemRow(
+                                first = group.items[index * 2],
+                                second = group.items.getOrNull(index * 2 + 1),
+                                selectedTag = group.selected,
+                                isSelectable = group.selectable,
+                                isLast = index == rowCount - 1,
+                                palette = palette,
+                                onItemSelected = { itemTag -> onItemSelected(groupTag, itemTag) },
+                                onItemUrlTest = onItemUrlTest,
+                                modifier = Modifier.animateItem(),
+                            )
+                        }
                     } else {
-                        item(key = "header:${group.tag}", contentType = "GroupHeader") {
+                        item(key = "header:$groupTag", contentType = "GroupHeader") {
                             headerContent(Modifier.animateItem())
                         }
-                    }
-                    if (isExpanded) {
-                        val rowItems = group.items.chunked(2)
-                        rowItems.forEachIndexed { rowIndex, row ->
-                            item(
-                                key = "row:${group.tag}:${row.first().tag}",
-                                contentType = "GroupItemRow",
-                            ) {
-                                GroupItemRow(
-                                    row = row,
-                                    selectedTag = group.selected,
-                                    isSelectable = group.selectable,
-                                    isLast = rowIndex == rowItems.lastIndex,
-                                    palette = palette,
-                                    onItemSelected = { itemTag -> onItemSelected(group.tag, itemTag) },
-                                    onItemUrlTest = onItemUrlTest,
-                                    modifier = Modifier.animateItem(),
-                                )
-                            }
-                        }
-                    } else {
-                        item(key = "dots:${group.tag}", contentType = "GroupDots") {
+                        item(key = "dots:$groupTag", contentType = "GroupDots") {
                             GroupDotsGrid(
                                 group = group,
                                 palette = palette,
-                                onClick = { onToggleExpanded(group.tag) },
+                                onClick = { onToggleExpanded(groupTag) },
                                 modifier = Modifier.animateItem(),
                             )
                         }
@@ -319,46 +322,30 @@ private val GroupCardBottomShape = RoundedCornerShape(bottomStart = 16.dp, botto
 
 @Immutable
 private data class UrlTestPalette(
-    val good: Color,
-    val medium: Color,
-    val bad: Color,
+    val status: StatusColors,
     val neutral: Color,
 ) {
     fun forDelay(delay: Int): Color = when {
         delay <= 0 -> neutral
-        delay < 800 -> good
-        delay < 1500 -> medium
-        else -> bad
+        delay < 800 -> status.good
+        delay < 1500 -> status.medium
+        else -> status.bad
     }
 }
 
 @Composable
 private fun rememberUrlTestPalette(): UrlTestPalette {
-    val darkTheme = isSystemInDarkTheme()
-    val neutral = MaterialTheme.colorScheme.onSurface.copy(alpha = if (darkTheme) 0.09f else 0.07f)
-    return remember(darkTheme, neutral) {
-        if (darkTheme) {
-            UrlTestPalette(
-                good = Color(0xFF7CB89E),
-                medium = Color(0xFFD3A45E),
-                bad = Color(0xFFDB8A62),
-                neutral = neutral,
-            )
-        } else {
-            UrlTestPalette(
-                good = Color(0xFF3D8168),
-                medium = Color(0xFFA8742F),
-                bad = Color(0xFFC25E32),
-                neutral = neutral,
-            )
-        }
-    }
+    val status = LocalStatusColors.current
+    val neutral = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isSystemInDarkTheme()) 0.09f else 0.07f)
+    return remember(status, neutral) { UrlTestPalette(status, neutral) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun GroupHeader(
-    group: Group,
+    tag: String,
+    displayType: String,
+    itemCount: Int,
     isExpanded: Boolean,
     isTesting: Boolean,
     onToggleExpanded: () -> Unit,
@@ -384,7 +371,7 @@ private fun GroupHeader(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = group.tag,
+                    text = tag,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurface,
@@ -393,7 +380,7 @@ private fun GroupHeader(
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 Text(
-                    text = group.displayType,
+                    text = displayType,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -403,7 +390,7 @@ private fun GroupHeader(
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
             ) {
                 Text(
-                    text = "${group.items.size}",
+                    text = itemCount.toString(),
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -513,7 +500,8 @@ private fun GroupDotsGrid(
 
 @Composable
 private fun GroupItemRow(
-    row: List<GroupItem>,
+    first: GroupItem,
+    second: GroupItem?,
     selectedTag: String,
     isSelectable: Boolean,
     isLast: Boolean,
@@ -540,7 +528,12 @@ private fun GroupItemRow(
             ),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            row.forEach { item ->
+            repeat(2) { column ->
+                val item = if (column == 0) first else second
+                if (item == null) {
+                    Spacer(modifier = Modifier.weight(1f))
+                    return@repeat
+                }
                 ProxyChip(
                     item = item,
                     isSelected = item.tag == selectedTag,
@@ -550,9 +543,6 @@ private fun GroupItemRow(
                     onUrlTest = { onItemUrlTest(item.tag) },
                     modifier = Modifier.weight(1f),
                 )
-            }
-            repeat(2 - row.size) {
-                Spacer(modifier = Modifier.weight(1f))
             }
         }
     }
@@ -608,7 +598,7 @@ private fun ProxyChip(
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -620,6 +610,9 @@ private fun ProxyChip(
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
                     if (item.urlTestDelay > 0) {
                         Text(
@@ -636,7 +629,14 @@ private fun ProxyChip(
             DropdownMenu(
                 expanded = true,
                 onDismissRequest = { showContextMenu = false },
+                modifier = Modifier.widthIn(max = 280.dp),
             ) {
+                Text(
+                    text = item.tag,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 DropdownMenuItem(
                     text = { Text(stringResource(R.string.url_test)) },
                     leadingIcon = {

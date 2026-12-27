@@ -7,7 +7,7 @@ import android.net.ProxyInfo
 import android.os.Build
 import android.os.Parcel
 import android.os.Process
-import io.nekohasekai.sfa.xposed.hooks.ReflectionAccess
+import de.robv.android.xposed.XposedHelpers
 import java.util.Locale
 
 object VpnSanitizer {
@@ -56,11 +56,10 @@ object VpnSanitizer {
         return caps
     }
 
-    fun sanitizeLinkProperties(source: LinkProperties): LinkProperties {
+    fun sanitizeLinkProperties(source: LinkProperties, vpnInterfaceNames: Set<String>): LinkProperties {
         val lp = cloneLinkProperties(source)
         clearHttpProxy(lp)
-        val iface = lp.interfaceName
-        if (isVpnInterface(iface)) {
+        if (isVpnInterface(lp.interfaceName, vpnInterfaceNames)) {
             lp.setInterfaceName(null)
         }
         @Suppress("UNCHECKED_CAST")
@@ -69,7 +68,7 @@ object VpnSanitizer {
             for (link in stacked) {
                 clearHttpProxy(link)
                 val iface = link.interfaceName
-                if (iface != null && isVpnInterface(iface)) {
+                if (iface != null && isVpnInterface(iface, vpnInterfaceNames)) {
                     removeStackedLinkMethod.invoke(lp, iface)
                 }
             }
@@ -77,19 +76,24 @@ object VpnSanitizer {
         return lp
     }
 
-    fun hasVpnInterface(lp: LinkProperties): Boolean {
-        if (isVpnInterface(lp.interfaceName)) {
+    fun hasVpnInterface(lp: LinkProperties, vpnInterfaceNames: Set<String>): Boolean {
+        if (isVpnInterface(lp.interfaceName, vpnInterfaceNames)) {
             return true
         }
         @Suppress("UNCHECKED_CAST")
         val stacked = getStackedLinksMethod.invoke(lp) as? List<LinkProperties> ?: return false
-        return stacked.any { isVpnInterface(it.interfaceName) }
+        return stacked.any { isVpnInterface(it.interfaceName, vpnInterfaceNames) }
     }
 
     fun isVpnInterface(iface: String?): Boolean {
         if (iface.isNullOrEmpty()) return false
         val name = iface.lowercase(Locale.US)
         return vpnInterfacePrefixes.any { name.startsWith(it) }
+    }
+
+    private fun isVpnInterface(iface: String?, vpnInterfaceNames: Set<String>): Boolean {
+        if (iface.isNullOrEmpty()) return false
+        return iface in vpnInterfaceNames || isVpnInterface(iface)
     }
 
     private fun sanitizeTransport(caps: NetworkCapabilities) {
@@ -99,17 +103,17 @@ object VpnSanitizer {
 
     private fun clearUnderlyingNetworks(caps: NetworkCapabilities) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val field = ReflectionAccess.findField(NetworkCapabilities::class.java, "mUnderlyingNetworks")
+            val field = XposedHelpers.findField(NetworkCapabilities::class.java, "mUnderlyingNetworks")
             field.set(caps, null)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val field = ReflectionAccess.findFieldIfExists(NetworkCapabilities::class.java, "mUnderlyingNetworks")
+            val field = XposedHelpers.findFieldIfExists(NetworkCapabilities::class.java, "mUnderlyingNetworks")
             field?.set(caps, null)
         }
     }
 
     private fun clearOwnerUid(caps: NetworkCapabilities) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val field = ReflectionAccess.findField(NetworkCapabilities::class.java, "mOwnerUid")
+            val field = XposedHelpers.findField(NetworkCapabilities::class.java, "mOwnerUid")
             field.setInt(caps, Process.INVALID_UID)
         }
     }
@@ -118,7 +122,7 @@ object VpnSanitizer {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             return
         }
-        val field = ReflectionAccess.findField(NetworkCapabilities::class.java, "mTransportInfo")
+        val field = XposedHelpers.findField(NetworkCapabilities::class.java, "mTransportInfo")
         val info = field.get(caps) ?: return
         if (info.javaClass.name.contains("VpnTransportInfo")) {
             field.set(caps, null)

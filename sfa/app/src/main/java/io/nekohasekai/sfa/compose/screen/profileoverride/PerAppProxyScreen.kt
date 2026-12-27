@@ -2,6 +2,7 @@ package io.nekohasekai.sfa.compose.screen.profileoverride
 
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.BadParcelableException
 import android.os.Build
 import android.util.Log
 import android.widget.Toast
@@ -10,6 +11,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -83,6 +85,8 @@ import io.nekohasekai.sfa.compose.shared.AppSelectionCard
 import io.nekohasekai.sfa.compose.shared.PackageCache
 import io.nekohasekai.sfa.compose.shared.SortMode
 import io.nekohasekai.sfa.compose.shared.buildDisplayPackages
+import io.nekohasekai.sfa.compose.shared.loadPackageCaches
+import io.nekohasekai.sfa.compose.shared.rememberAppIconCache
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
 import io.nekohasekai.sfa.constant.Status
@@ -167,7 +171,7 @@ fun PerAppProxyScreen(
                 sortMode = sortMode,
                 sortReverse = sortReverse,
             )
-        currentPackages = displayPackages
+        updateCurrentPackages(searchQuery)
     }
 
     fun saveSelectedApplications(newUids: Set<Int>) {
@@ -210,7 +214,9 @@ fun PerAppProxyScreen(
                         scanPackages.map { packageCache ->
                             async {
                                 if (PerAppProxyScanner.scanChinaPackage(packageCache.info)) {
-                                    found[packageCache.packageName] = packageCache
+                                    synchronized(found) {
+                                        found[packageCache.packageName] = packageCache
+                                    }
                                 }
                                 val nextValue = progressInt.incrementAndGet()
                                 withContext(Dispatchers.Main) {
@@ -233,22 +239,12 @@ fun PerAppProxyScreen(
         isLoading = true
         val packageManagerFlags =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                PackageManager.GET_PERMISSIONS or PackageManager.MATCH_UNINSTALLED_PACKAGES or
-                    PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
-                    PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
+                PackageManager.GET_PERMISSIONS or PackageManager.MATCH_UNINSTALLED_PACKAGES
             } else {
                 @Suppress("DEPRECATION")
-                PackageManager.GET_PERMISSIONS or PackageManager.GET_UNINSTALLED_PACKAGES or
-                    PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
-                    PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
+                PackageManager.GET_PERMISSIONS or PackageManager.GET_UNINSTALLED_PACKAGES
             }
-        val retryFlags =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS
-            } else {
-                @Suppress("DEPRECATION")
-                PackageManager.GET_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS
-            }
+        var loadError: String? = null
         val loadResult =
             withContext(Dispatchers.IO) {
                 try {
@@ -258,14 +254,10 @@ fun PerAppProxyScreen(
                         } else {
                             Settings.PER_APP_PROXY_EXCLUDE
                         }
-                    val installedPackages = PackageQueryManager.getInstalledPackages(packageManagerFlags, retryFlags)
-                    val packageManager = context.packageManager
-                    val packageCaches =
-                        installedPackages.mapNotNull { packageInfo ->
-                            if (packageInfo.packageName == context.packageName) return@mapNotNull null
-                            val appInfo = packageInfo.applicationInfo ?: return@mapNotNull null
-                            PackageCache(packageInfo, appInfo, packageManager)
-                        }
+                    val installedPackages =
+                        PackageQueryManager.getInstalledPackages(packageManagerFlags)
+                            .filter { it.packageName != context.packageName }
+                    val packageCaches = loadPackageCaches(context.packageManager, installedPackages)
                     val selectedPackageNames = Settings.perAppProxyList.toMutableSet()
                     val selectedUidSet =
                         packageCaches.mapNotNull { packageCache ->
@@ -277,13 +269,17 @@ fun PerAppProxyScreen(
                         }.toSet()
                     LoadResult(mode, packageCaches, selectedUidSet)
                 } catch (_: PrivilegedAccessRequiredException) {
+                    loadError = context.getString(R.string.privileged_access_required)
+                    null
+                } catch (e: BadParcelableException) {
+                    loadError = e.message
                     null
                 }
             }
         if (loadResult == null) {
             Toast.makeText(
                 context,
-                R.string.privileged_access_required,
+                loadError,
                 Toast.LENGTH_LONG,
             ).show()
             onBack()
@@ -293,7 +289,6 @@ fun PerAppProxyScreen(
         packages = loadResult.packages
         selectedUids = loadResult.selectedUids
         applyFilter()
-        updateCurrentPackages(searchQuery)
         isLoading = false
     }
 
@@ -422,20 +417,14 @@ fun PerAppProxyScreen(
     }
 
     val scaffoldPadding = LocalScaffoldPadding.current
+    val iconCache = rememberAppIconCache()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surface)
             .padding(scaffoldPadding),
     ) {
-        AnimatedVisibility(
-            visible = isLoading,
-            enter = fadeIn(),
-            exit = fadeOut(),
-        ) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        }
-
         Surface(
             modifier = Modifier.fillMaxWidth(),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -501,24 +490,34 @@ fun PerAppProxyScreen(
             )
         }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding =
-            androidx.compose.foundation.layout.PaddingValues(
-                horizontal = 16.dp,
-                vertical = 12.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(currentPackages, key = { it.packageName }) { packageCache ->
-                AppSelectionCard(
-                    packageCache = packageCache,
-                    selected = selectedUids.contains(packageCache.uid),
-                    onToggle = { selected -> toggleSelection(packageCache, selected) },
-                    onCopyLabel = { clipboardText = packageCache.applicationLabel },
-                    onCopyPackage = { clipboardText = packageCache.packageName },
-                    onCopyUid = { clipboardText = packageCache.uid.toString() },
-                )
+        Box(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding =
+                androidx.compose.foundation.layout.PaddingValues(
+                    horizontal = 16.dp,
+                    vertical = 12.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(currentPackages, key = { it.packageName }) { packageCache ->
+                    AppSelectionCard(
+                        packageCache = packageCache,
+                        iconCache = iconCache,
+                        selected = selectedUids.contains(packageCache.uid),
+                        onToggle = { selected -> toggleSelection(packageCache, selected) },
+                        onCopyLabel = { clipboardText = packageCache.applicationLabel },
+                        onCopyPackage = { clipboardText = packageCache.packageName },
+                        onCopyUid = { clipboardText = packageCache.uid.toString() },
+                    )
+                }
+            }
+            androidx.compose.animation.AnimatedVisibility(
+                visible = isLoading,
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
         }
     }
@@ -1245,6 +1244,7 @@ object PerAppProxyScanner {
             "com.apple",
             "com.zhiliaoapp.musically", // Banned by China
             "com.android.providers.downloads",
+            "app.revanced.android.gms",
         )
 
     private val chinaAppPrefixList =
@@ -1296,22 +1296,12 @@ object PerAppProxyScanner {
 
     suspend fun scanAllChinaApps(): Set<String> = withContext(Dispatchers.Default) {
         val packageManagerFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            PackageManager.MATCH_UNINSTALLED_PACKAGES or
-                PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
-                PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
+            PackageManager.MATCH_UNINSTALLED_PACKAGES
         } else {
             @Suppress("DEPRECATION")
-            PackageManager.GET_UNINSTALLED_PACKAGES or
-                PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
-                PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
+            PackageManager.GET_UNINSTALLED_PACKAGES
         }
-        val retryFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            PackageManager.MATCH_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS
-        } else {
-            @Suppress("DEPRECATION")
-            PackageManager.GET_UNINSTALLED_PACKAGES or PackageManager.GET_PERMISSIONS
-        }
-        val installedPackages = PackageQueryManager.getInstalledPackages(packageManagerFlags, retryFlags)
+        val installedPackages = PackageQueryManager.getInstalledPackages(packageManagerFlags)
         val chinaApps = mutableSetOf<String>()
         installedPackages.map { packageInfo ->
             async {
@@ -1338,25 +1328,43 @@ object PerAppProxyScanner {
         }
         try {
             val appInfo = packageInfo.applicationInfo ?: return false
-            packageInfo.services?.forEach {
+            val componentFlags = PackageManager.GET_ACTIVITIES or PackageManager.GET_SERVICES or
+                PackageManager.GET_RECEIVERS or PackageManager.GET_PROVIDERS
+            val archivePath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                !appInfo.splitPublicSourceDirs.isNullOrEmpty()
+            ) {
+                File(appInfo.publicSourceDir).parent
+            } else {
+                appInfo.publicSourceDir
+            }
+            val archiveInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                Application.packageManager.getPackageArchiveInfo(
+                    archivePath,
+                    PackageManager.PackageInfoFlags.of(componentFlags.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                Application.packageManager.getPackageArchiveInfo(archivePath, componentFlags)
+            }
+            archiveInfo?.services?.forEach {
                 if (it.name.matches(chinaAppRegex)) {
                     Log.d("PerAppProxyScanner", "Match service ${it.name} in $packageName")
                     return true
                 }
             }
-            packageInfo.activities?.forEach {
+            archiveInfo?.activities?.forEach {
                 if (it.name.matches(chinaAppRegex)) {
                     Log.d("PerAppProxyScanner", "Match activity ${it.name} in $packageName")
                     return true
                 }
             }
-            packageInfo.receivers?.forEach {
+            archiveInfo?.receivers?.forEach {
                 if (it.name.matches(chinaAppRegex)) {
                     Log.d("PerAppProxyScanner", "Match receiver ${it.name} in $packageName")
                     return true
                 }
             }
-            packageInfo.providers?.forEach {
+            archiveInfo?.providers?.forEach {
                 if (it.name.matches(chinaAppRegex)) {
                     Log.d("PerAppProxyScanner", "Match provider ${it.name} in $packageName")
                     return true

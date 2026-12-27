@@ -8,13 +8,13 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequest
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.checkConfig
+import io.nekohasekai.libbox.newStandaloneCommandClient
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.database.TypedProfile
 import io.nekohasekai.sfa.utils.HTTPClient
-import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.util.Date
 import java.util.concurrent.TimeUnit
@@ -41,20 +41,15 @@ class UpdateProfileWork {
                 return
             }
 
-            var minDelay =
-                remoteProfiles.minByOrNull { it.typed.autoUpdateInterval }!!.typed.autoUpdateInterval.toLong()
-            val nowSeconds = System.currentTimeMillis() / 1000L
-            val minInitDelay =
-                remoteProfiles.minOf { (it.typed.autoUpdateInterval * 60) - (nowSeconds - (it.typed.lastUpdated.time / 1000L)) }
-            if (minDelay < 15) minDelay = 15
+            val updateInterval = remoteProfiles.minOf { it.typed.autoUpdateInterval }.toLong()
+            val nextUpdateTime =
+                remoteProfiles.minOf { it.typed.lastUpdated.time + TimeUnit.MINUTES.toMillis(it.typed.autoUpdateInterval.toLong()) }
             WorkManager.getInstance(Application.application).enqueueUniquePeriodicWork(
                 WORK_NAME,
                 ExistingPeriodicWorkPolicy.UPDATE,
-                PeriodicWorkRequest.Builder(UpdateTask::class.java, minDelay, TimeUnit.MINUTES)
-                    .apply {
-                        if (minInitDelay > 0) setInitialDelay(minInitDelay, TimeUnit.SECONDS)
-                        setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
-                    }
+                PeriodicWorkRequest.Builder(UpdateTask::class.java, updateInterval, TimeUnit.MINUTES)
+                    .setNextScheduleTimeOverride(nextUpdateTime)
+                    .setBackoffCriteria(BackoffPolicy.LINEAR, 15, TimeUnit.MINUTES)
                     .build(),
             )
         }
@@ -62,14 +57,6 @@ class UpdateProfileWork {
 
     class UpdateTask(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
         override suspend fun doWork(): Result {
-            try {
-                Application.application.awaitLibboxInitialization()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(TAG, "initialize core for profile update", e)
-                return Result.retry()
-            }
             var selectedProfileUpdated = false
             val remoteProfiles =
                 ProfileManager.list()
@@ -85,7 +72,7 @@ class UpdateProfileWork {
                 }
                 try {
                     val content = HTTPClient().use { it.getString(profile.typed.remoteURL) }
-                    Libbox.checkConfig(content)
+                    checkConfig(content)
                     val file = File(profile.typed.path)
                     if (file.readText() != content) {
                         File(profile.typed.path).writeText(content)
@@ -102,7 +89,7 @@ class UpdateProfileWork {
             }
             if (selectedProfileUpdated) {
                 runCatching {
-                    Libbox.newStandaloneCommandClient().serviceReload()
+                    checkNotNull(newStandaloneCommandClient()).use { it.serviceReload() }
                 }
             }
             return if (success) {

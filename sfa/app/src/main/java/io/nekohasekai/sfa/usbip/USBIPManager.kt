@@ -64,7 +64,7 @@ object USBIPManager {
             for (session in current) {
                 session.closed = true
                 for (bridge in session.bridges.values) bridge.close()
-                closeProviderSession(session.session)
+                runCatching { session.session.use { it.goClose() } }
             }
             synchronized(access) { endErrors.clear() }
             publish()
@@ -77,22 +77,18 @@ object USBIPManager {
 
     private fun attachInternal(context: Context, serverTag: String, device: UsbDevice) {
         val deviceId = "dev-${counter.incrementAndGet()}"
-        var session: ServerSession? = null
-        var bridgeToClose: UsbDeviceBridge? = null
         try {
-            val currentSession = ensureSession(serverTag)
-            session = currentSession
-            synchronized(access) { currentSession.devices[deviceId] = providedDevice(deviceId, serverTag, device) }
+            val session = ensureSession(serverTag)
+            synchronized(access) { session.devices[deviceId] = providedDevice(deviceId, serverTag, device) }
             publish()
             startServiceIfNeeded(context)
             val manager = context.getSystemService(Context.USB_SERVICE) as UsbManager
             val (bridge, descriptor) =
-                UsbDeviceBridge.open(deviceId, serverTag, manager, device) { response -> sendResponse(currentSession, response) }
-            bridgeToClose = bridge
+                UsbDeviceBridge.open(deviceId, serverTag, manager, device) { response -> sendResponse(session, response) }
             val kept =
                 synchronized(access) {
-                    if (currentSession.devices.containsKey(deviceId)) {
-                        currentSession.bridges[deviceId] = bridge
+                    if (session.devices.containsKey(deviceId)) {
+                        session.bridges[deviceId] = bridge
                         true
                     } else {
                         false
@@ -102,16 +98,8 @@ object USBIPManager {
                 bridge.close()
                 return
             }
-            currentSession.session.attachDevice(descriptor)
-            bridgeToClose = null
+            session.session.attachDevice(descriptor)
         } catch (e: Throwable) {
-            val openedBridge = bridgeToClose
-            if (openedBridge != null) {
-                synchronized(access) {
-                    session?.bridges?.remove(deviceId)
-                }
-                openedBridge.close()
-            }
             markError(serverTag, deviceId, e.message ?: "attach failed")
         }
     }
@@ -132,10 +120,10 @@ object USBIPManager {
     // and would otherwise block URB dispatch for already-open sessions.
     private fun ensureSession(serverTag: String): ServerSession {
         synchronized(access) { sessions[serverTag]?.let { return it } }
-        val libboxSession = CommandTarget.standaloneClient().provideUSBDevices(handler(serverTag))
+        val libboxSession = checkNotNull(CommandTarget.useStandaloneClient { it.provideUSBDevices(handler(serverTag)) })
         synchronized(access) {
             sessions[serverTag]?.let {
-                closeProviderSession(libboxSession)
+                runCatching { libboxSession.use { s -> s.goClose() } }
                 return it
             }
             val session = ServerSession(serverTag, libboxSession)
@@ -205,7 +193,7 @@ object USBIPManager {
                 session.bridges.values.toList().also { session.bridges.clear() }
             }
         for (bridge in bridges) bridge.close()
-        closeProviderSession(session.session)
+        runCatching { session.session.use { it.goClose() } }
         synchronized(access) { sessions.remove(serverTag) }
         publish()
         stopServiceIfIdle()
@@ -237,17 +225,9 @@ object USBIPManager {
                 }
             }
         if (empty) {
-            closeProviderSession(session.session)
+            runCatching { session.session.use { it.goClose() } }
             publish()
             stopServiceIfIdle()
-        }
-    }
-
-    private fun closeProviderSession(session: USBProviderSession) {
-        scope.launch {
-            runCatching {
-                session.close()
-            }
         }
     }
 

@@ -4,9 +4,9 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.checkConfig
+import io.nekohasekai.libbox.decodeProfileContent
 import io.nekohasekai.sfa.R
-import io.nekohasekai.sfa.bg.UpdateProfileWork
 import io.nekohasekai.sfa.database.Profile
 import io.nekohasekai.sfa.database.ProfileManager
 import io.nekohasekai.sfa.database.TypedProfile
@@ -245,8 +245,7 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
                 ProfileSource.CreateNew -> "{}"
                 ProfileSource.Import -> {
                     if (state.qrsData != null) {
-                        val content = Libbox.decodeProfileContent(state.qrsData)
-                        content.config
+                        decodeProfileContent(state.qrsData).config
                     } else {
                         state.importUri?.let { uri ->
                             val sourceURL = uri.toString()
@@ -269,7 +268,7 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
             }
 
         // Validate config
-        Libbox.checkConfig(configContent)
+        checkConfig(configContent)
         configFile.writeText(configContent)
 
         // Create profile in database and select it
@@ -301,18 +300,13 @@ class NewProfileViewModel(application: Application) : AndroidViewModel(applicati
 
         // Fetch initial config - this MUST succeed for remote profiles
         val content = HTTPClient().use { it.getString(state.remoteUrl) }
-        Libbox.checkConfig(content)
+        checkConfig(content)
         val configContent = content
 
         configFile.writeText(configContent)
 
         // Create profile in database and select it
         ProfileManager.create(profile, andSelect = true)
-
-        // Reconfigure updater if auto-update is enabled
-        if (state.autoUpdate) {
-            UpdateProfileWork.reconfigureUpdater()
-        }
 
         return profile
     }

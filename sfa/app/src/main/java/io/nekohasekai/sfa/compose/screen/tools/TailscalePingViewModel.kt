@@ -6,9 +6,7 @@ import io.nekohasekai.libbox.TailscalePingResult
 import io.nekohasekai.libbox.TailscalePingSession
 import io.nekohasekai.sfa.compose.base.BaseViewModel
 import io.nekohasekai.sfa.utils.CommandTarget
-import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -30,13 +28,9 @@ class TailscalePingViewModel : BaseViewModel<TailscalePingState, Nothing>() {
     @Volatile
     private var pingSession: TailscalePingSession? = null
 
-    @Volatile
-    private var sessionGeneration = 0L
-
     override fun createInitialState() = TailscalePingState()
 
     fun startPing(endpointTag: String, peerIP: String) {
-        val generation = ++sessionGeneration
         updateState {
             copy(
                 isRunning = true,
@@ -48,16 +42,15 @@ class TailscalePingViewModel : BaseViewModel<TailscalePingState, Nothing>() {
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val newSession =
-                    CommandTarget.standaloneClient()
-                        .startTailscalePing(
+                val session =
+                    CommandTarget.useStandaloneClient {
+                        it.startTailscalePing(
                             endpointTag,
                             peerIP,
                             object : TailscalePingHandler {
-                                override fun onPingResult(result: TailscalePingResult?) {
-                                    result ?: return
+                                override fun onPingResult(result: TailscalePingResult) {
                                     viewModelScope.launch {
-                                        if (!isCurrentSession(generation)) return@launch
+                                        if (!currentState.isRunning) return@launch
                                         if (result.error.isNotEmpty()) {
                                             updateState { copy(error = result.error) }
                                             return@launch
@@ -82,60 +75,39 @@ class TailscalePingViewModel : BaseViewModel<TailscalePingState, Nothing>() {
                                     }
                                 }
 
-                                override fun onError(message: String?) {
+                                override fun onError(message: String) {
                                     viewModelScope.launch {
-                                        if (!isCurrentSession(generation)) return@launch
+                                        if (!currentState.isRunning) return@launch
                                         updateState { copy(isRunning = false) }
+                                        val current = pingSession
                                         pingSession = null
+                                        runCatching { current?.use { it.goClose() } }
                                     }
                                 }
                             },
                         )
-                setPingSession(generation, newSession)
+                    }
+                if (!currentState.isRunning) {
+                    runCatching { session?.use { it.goClose() } }
+                    return@launch
+                }
+                pingSession = session
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    if (!isCurrentSession(generation)) return@withContext
+                    if (!currentState.isRunning) return@withContext
                     updateState { copy(isRunning = false) }
+                    val current = pingSession
                     pingSession = null
+                    runCatching { current?.use { it.goClose() } }
                 }
             }
         }
     }
 
-    private fun isCurrentSession(generation: Long): Boolean = sessionGeneration == generation && currentState.isRunning
-
-    @OptIn(DelicateCoroutinesApi::class)
-    private fun closePingSession(session: TailscalePingSession) {
-        GlobalScope.launch(Dispatchers.IO) {
-            runCatching {
-                session.close()
-            }
-        }
-    }
-
-    private fun closePingSession() {
-        val session = pingSession ?: return
-        pingSession = null
-        closePingSession(session)
-    }
-
-    private fun setPingSession(generation: Long, newSession: TailscalePingSession) {
-        if (!isCurrentSession(generation)) {
-            closePingSession(newSession)
-            return
-        }
-        pingSession = newSession
-        if (!isCurrentSession(generation)) {
-            if (pingSession === newSession) {
-                pingSession = null
-            }
-            closePingSession(newSession)
-        }
-    }
-
     fun stopPing() {
-        sessionGeneration++
-        closePingSession()
+        val current = pingSession
+        pingSession = null
+        runCatching { current?.use { it.goClose() } }
         updateState { copy(isRunning = false) }
     }
 

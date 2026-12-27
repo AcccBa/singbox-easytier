@@ -3,6 +3,7 @@ package io.nekohasekai.sfa.xposed.hooks.hidevpn
 import android.net.NetworkCapabilities
 import android.os.Binder
 import android.os.Bundle
+import de.robv.android.xposed.XposedHelpers
 import io.nekohasekai.sfa.xposed.HookErrorStore
 import io.nekohasekai.sfa.xposed.VpnHideContext
 import io.nekohasekai.sfa.xposed.VpnSanitizer
@@ -128,7 +129,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     // region requestNetwork versions
 
     private fun hookRequestNetworkV8() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "requestNetwork",
             NetworkCapabilities::class.java,
@@ -148,7 +149,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookRequestNetworkV11() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "requestNetwork",
             NetworkCapabilities::class.java,
@@ -169,7 +170,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookRequestNetworkV12() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "requestNetwork",
             Int::class.javaPrimitiveType,
@@ -194,7 +195,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookRequestNetworkV16() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "requestNetwork",
             Int::class.javaPrimitiveType,
@@ -224,7 +225,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     // region listenForNetwork versions
 
     private fun hookListenForNetworkV8() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "listenForNetwork",
             NetworkCapabilities::class.java,
@@ -242,7 +243,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookListenForNetworkV11() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "listenForNetwork",
             NetworkCapabilities::class.java,
@@ -261,7 +262,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookListenForNetworkV12() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "listenForNetwork",
             NetworkCapabilities::class.java,
@@ -282,7 +283,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookListenForNetworkV16() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "listenForNetwork",
             NetworkCapabilities::class.java,
@@ -308,7 +309,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     // region pendingRequestForNetwork versions
 
     private fun hookPendingRequestForNetworkV8() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "pendingRequestForNetwork",
             NetworkCapabilities::class.java,
@@ -325,7 +326,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookPendingRequestForNetworkV11() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "pendingRequestForNetwork",
             NetworkCapabilities::class.java,
@@ -343,7 +344,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookPendingRequestForNetworkV12() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "pendingRequestForNetwork",
             NetworkCapabilities::class.java,
@@ -366,7 +367,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     // region pendingListenForNetwork versions
 
     private fun hookPendingListenForNetworkV8() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "pendingListenForNetwork",
             NetworkCapabilities::class.java,
@@ -383,7 +384,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookPendingListenForNetworkV11() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "pendingListenForNetwork",
             NetworkCapabilities::class.java,
@@ -401,7 +402,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookPendingListenForNetworkV12() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "pendingListenForNetwork",
             NetworkCapabilities::class.java,
@@ -424,7 +425,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     // region default capabilities
 
     private fun hookCreateDefaultNetworkCapabilities() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "createDefaultNetworkCapabilitiesForUid",
             Int::class.javaPrimitiveType,
@@ -440,7 +441,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
     }
 
     private fun hookCopyDefaultNetworkCapabilities() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "copyDefaultNetworkCapabilitiesForUid",
             NetworkCapabilities::class.java,
@@ -486,7 +487,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
 
     private fun hookCallCallbackForRequestWithAgent() {
         val (nriClass, naiClass) = helper.resolveNriAndNaiClasses()
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "callCallbackForRequest",
             nriClass,
@@ -517,7 +518,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
 
     private fun hookCallCallbackForRequestWithBundle() {
         val (nriClass, _) = helper.resolveNriAndNaiClasses()
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "callCallbackForRequest",
             nriClass,
@@ -541,7 +542,7 @@ class HookConnectivityManagerRequestNetwork(private val helper: ConnectivityServ
 
     private fun hookSendPendingIntentForRequest() {
         val (nriClass, naiClass) = helper.resolveNriAndNaiClasses()
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "sendPendingIntentForRequest",
             nriClass,

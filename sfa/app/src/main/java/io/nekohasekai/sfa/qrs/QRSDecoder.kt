@@ -2,10 +2,9 @@ package io.nekohasekai.sfa.qrs
 
 import android.util.Base64
 import java.io.ByteArrayOutputStream
-import java.io.Closeable
 import java.util.zip.Inflater
 
-class QRSDecoder : Closeable {
+class QRSDecoder {
     private var codec: LubyCodec? = null
     private var state: LubyCodec.DecodingState? = null
     private val processedHashes = mutableSetOf<Int>()
@@ -128,14 +127,6 @@ class QRSDecoder : Closeable {
         codec = null
         state = null
         processedHashes.clear()
-    }
-
-    @Synchronized
-    override fun close() {
-        codec = null
-        state = null
-        processedHashes.clear()
-        inflater.end()
     }
 
     val progress: DecodeProgress?

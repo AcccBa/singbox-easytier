@@ -2,7 +2,7 @@ package io.nekohasekai.sfa.database
 
 import android.os.Build
 import androidx.room.Room
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.hasTunInbound
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.BuildConfig
 import io.nekohasekai.sfa.bg.ProxyService
@@ -18,6 +18,7 @@ import io.nekohasekai.sfa.ktx.long
 import io.nekohasekai.sfa.ktx.map
 import io.nekohasekai.sfa.ktx.string
 import io.nekohasekai.sfa.ktx.stringSet
+import io.nekohasekai.sfa.update.FDroidMirror
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
@@ -41,6 +42,7 @@ object Settings {
     var serviceMode by dataStore.string(SettingsKey.SERVICE_MODE) { ServiceMode.NORMAL }
     var startedByUser by dataStore.boolean(SettingsKey.STARTED_BY_USER)
 
+    var updateSource by dataStore.string(SettingsKey.UPDATE_SOURCE) { "github" }
     var checkUpdateEnabled by dataStore.boolean(SettingsKey.CHECK_UPDATE_ENABLED) { false }
     var updateCheckPrompted by dataStore.boolean(SettingsKey.UPDATE_CHECK_PROMPTED) { false }
     var updateTrack by dataStore.string(SettingsKey.UPDATE_TRACK) {
@@ -63,10 +65,20 @@ object Settings {
             "SHIZUKU"
         }
     }
+    var fdroidCustomMirrors by dataStore.stringSet(SettingsKey.FDROID_CUSTOM_MIRRORS) { emptySet() }
+    var fdroidMirror: FDroidMirror
+        get() {
+            val url = dataStore.getString(SettingsKey.FDROID_MIRROR_URL) ?: return FDroidMirror.default
+            FDroidMirror.builtin.firstOrNull { it.url == url }?.let { return it }
+            fdroidCustomMirrors.asSequence().map(FDroidMirror::fromCustom).firstOrNull { it.url == url }?.let { return it }
+            dataStore.remove(SettingsKey.FDROID_MIRROR_URL)
+            return FDroidMirror.default
+        }
+        set(value) = dataStore.putString(SettingsKey.FDROID_MIRROR_URL, value.url)
+
     var autoUpdateEnabled by dataStore.boolean(SettingsKey.AUTO_UPDATE_ENABLED) { false }
     var dynamicNotification by dataStore.boolean(SettingsKey.DYNAMIC_NOTIFICATION) { true }
     var disableDeprecatedWarnings by dataStore.boolean(SettingsKey.DISABLE_DEPRECATED_WARNINGS) { false }
-    var hideFromRecentTasks by dataStore.boolean(SettingsKey.HIDE_FROM_RECENT_TASKS) { false }
 
     const val PER_APP_PROXY_DISABLED = 0
     const val PER_APP_PROXY_EXCLUDE = 1
@@ -138,25 +150,27 @@ object Settings {
         else -> ProxyService::class.java
     }
 
-    suspend fun rebuildServiceMode(): Boolean {
-        var newMode = ServiceMode.NORMAL
+    suspend fun rebuildServiceMode() {
+        val newMode = detectServiceMode()
+        if (serviceMode != newMode) {
+            serviceMode = newMode
+        }
+    }
+
+    suspend fun detectServiceMode(): String {
         try {
             if (needVPNService()) {
-                newMode = ServiceMode.VPN
+                return ServiceMode.VPN
             }
         } catch (_: Exception) {
         }
-        if (serviceMode == newMode) {
-            return false
-        }
-        serviceMode = newMode
-        return true
+        return ServiceMode.NORMAL
     }
 
     private suspend fun needVPNService(): Boolean {
         val selectedProfileId = selectedProfile
         if (selectedProfileId == -1L) return false
         val profile = ProfileManager.get(selectedProfileId) ?: return false
-        return Libbox.hasTunInbound(File(profile.typed.path).readText())
+        return hasTunInbound(File(profile.typed.path).readText())
     }
 }

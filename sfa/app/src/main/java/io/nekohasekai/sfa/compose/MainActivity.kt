@@ -2,9 +2,7 @@ package io.nekohasekai.sfa.compose
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.ActivityManager
 import android.content.ContentResolver
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
@@ -87,7 +85,6 @@ import androidx.compose.ui.text.fromHtml
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.os.ConfigurationCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -97,7 +94,8 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.jeziellago.compose.markdowntext.MarkdownText
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.newStandaloneCommandClient
+import io.nekohasekai.libbox.parseRemoteProfileImportLink
 import io.nekohasekai.sfa.Application
 import io.nekohasekai.sfa.BuildConfig
 import io.nekohasekai.sfa.R
@@ -117,7 +115,6 @@ import io.nekohasekai.sfa.compose.component.ServiceStatusBar
 import io.nekohasekai.sfa.compose.component.SnackbarHost
 import io.nekohasekai.sfa.compose.component.UpdateAvailableDialog
 import io.nekohasekai.sfa.compose.component.UptimeText
-import io.nekohasekai.sfa.compose.model.Connection
 import io.nekohasekai.sfa.compose.navigation.NavHost
 import io.nekohasekai.sfa.compose.navigation.NewProfileArgs
 import io.nekohasekai.sfa.compose.navigation.ProfileRoutes
@@ -127,15 +124,15 @@ import io.nekohasekai.sfa.compose.screen.configuration.ProfileImportHandler
 import io.nekohasekai.sfa.compose.screen.connections.ConnectionDetailsScreen
 import io.nekohasekai.sfa.compose.screen.connections.ConnectionsPage
 import io.nekohasekai.sfa.compose.screen.connections.ConnectionsViewModel
+import io.nekohasekai.sfa.compose.screen.connections.rememberConnectionDetails
 import io.nekohasekai.sfa.compose.screen.dashboard.DashboardViewModel
 import io.nekohasekai.sfa.compose.screen.dashboard.GroupsCard
 import io.nekohasekai.sfa.compose.screen.dashboard.groups.GroupsViewModel
 import io.nekohasekai.sfa.compose.screen.log.LogViewModel
-import io.nekohasekai.sfa.compose.screen.tools.OpenConnectStatusViewModel
-import io.nekohasekai.sfa.compose.screen.tools.OpenVPNStatusViewModel
 import io.nekohasekai.sfa.compose.screen.tools.TaildropSendManager
 import io.nekohasekai.sfa.compose.screen.tools.TailscaleSSHSharedViewModel
 import io.nekohasekai.sfa.compose.screen.tools.TailscaleStatusViewModel
+import io.nekohasekai.sfa.compose.screen.tools.VPNStatusViewModel
 import io.nekohasekai.sfa.compose.screen.usbip.USBIPStatusViewModel
 import io.nekohasekai.sfa.compose.theme.Theme
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
@@ -150,6 +147,7 @@ import io.nekohasekai.sfa.database.Settings
 import io.nekohasekai.sfa.ktx.hasPermission
 import io.nekohasekai.sfa.ktx.launchCustomTab
 import io.nekohasekai.sfa.update.UpdateState
+import io.nekohasekai.sfa.utils.AppLanguage
 import io.nekohasekai.sfa.utils.RemoteControlManager
 import io.nekohasekai.sfa.vendor.Vendor
 import kotlinx.coroutines.Dispatchers
@@ -169,7 +167,6 @@ class MainActivity :
     private var showBackgroundLocationDialog by mutableStateOf(false)
     private var showLocalNetworkPermissionDialog by mutableStateOf(false)
     private var notificationPermissionRequested = false
-    private var localNetworkPermissionRequested = false
     private var showImportProfileDialog by mutableStateOf(false)
     private var pendingImportProfile by mutableStateOf<Triple<String, String, String>?>(null)
     private var showImportLocalProfileDialog by mutableStateOf(false)
@@ -205,9 +202,7 @@ class MainActivity :
         }
 
     private val localNetworkPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-            startService()
-        }
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     private val prepareLauncher =
         registerForActivityResult(
@@ -223,14 +218,19 @@ class MainActivity :
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ConfigurationCompat.getLocales(resources.configuration)[0]?.let { locale ->
-            runCatching {
-                Libbox.setLocale(locale.toLanguageTag())
-            }.onFailure {
-                Log.d("MainActivity", "set locale: ${it.message}")
+        AppLanguage.applyCoreLocale(this)
+        enableEdgeToEdge()
+
+        if (savedInstanceState == null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN &&
+            !hasPermission(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        ) {
+            if (ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_LOCAL_NETWORK)) {
+                showLocalNetworkPermissionDialog = true
+            } else {
+                localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
             }
         }
-        enableEdgeToEdge()
 
         lifecycleScope.launch {
             Settings.dataStore.initialize()
@@ -264,32 +264,6 @@ class MainActivity :
         handleIntent(intent)
     }
 
-    override fun onResume() {
-        super.onResume()
-        lifecycleScope.launch {
-            Settings.dataStore.initialize()
-            applyHideFromRecentTasks(Settings.hideFromRecentTasks)
-        }
-    }
-
-    fun applyHideFromRecentTasks(hide: Boolean) {
-        runCatching {
-            val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val currentTask = activityManager.appTasks.firstOrNull {
-                val taskInfo = it.taskInfo ?: return@firstOrNull false
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    taskInfo.taskId == taskId
-                } else {
-                    @Suppress("DEPRECATION")
-                    taskInfo.id == taskId
-                }
-            }
-            currentTask?.setExcludeFromRecents(hide)
-        }.onFailure {
-            Log.w("MainActivity", "Failed to update recent tasks visibility", it)
-        }
-    }
-
     private fun handleIntent(intent: Intent?) {
         if (intent == null) {
             return
@@ -314,11 +288,11 @@ class MainActivity :
         }
         if (uri.scheme == "sing-box" && uri.host == "import-remote-profile") {
             try {
-                val profile = Libbox.parseRemoteProfileImportLink(uri.toString())
+                val profile = parseRemoteProfileImportLink(uri.toString())
                 pendingImportProfile = Triple(profile.name, profile.host, profile.url)
                 showImportProfileDialog = true
             } catch (e: Exception) {
-                pendingIntentErrorMessage = e.message ?: "Failed to parse profile link"
+                pendingIntentErrorMessage = e.message ?: getString(R.string.error_parse_profile_link)
             }
             return
         }
@@ -364,29 +338,13 @@ class MainActivity :
                     return@launch
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN &&
-                !hasPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) &&
-                !localNetworkPermissionRequested
-            ) {
-                localNetworkPermissionRequested = true
-                if (ActivityCompat.shouldShowRequestPermissionRationale(this@MainActivity, Manifest.permission.ACCESS_LOCAL_NETWORK)) {
-                    showLocalNetworkPermissionDialog = true
-                } else {
-                    localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                }
-                return@launch
-            }
             startService0()
         }
     }
 
     private fun startService0() {
         lifecycleScope.launch(Dispatchers.IO) {
-            if (Settings.rebuildServiceMode()) {
-                withContext(Dispatchers.Main) {
-                    connection.reconnect()
-                }
-            }
+            Settings.rebuildServiceMode()
             if (Settings.serviceMode == ServiceMode.VPN) {
                 if (prepare()) {
                     return@launch
@@ -498,7 +456,7 @@ class MainActivity :
                                 when (modeToShow) {
                                     UiEvent.ApplyServiceChange.Mode.Reload -> {
                                         withContext(Dispatchers.IO) {
-                                            Libbox.newStandaloneCommandClient().serviceReload()
+                                            checkNotNull(newStandaloneCommandClient()).use { it.serviceReload() }
                                         }
                                     }
 
@@ -581,10 +539,7 @@ class MainActivity :
             LocalNetworkPermissionDialog(onConfirm = {
                 showLocalNetworkPermissionDialog = false
                 localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-            }, onDismiss = {
-                showLocalNetworkPermissionDialog = false
-                startService()
-            })
+            }, onDismiss = { showLocalNetworkPermissionDialog = false })
         }
 
         // Handle import remote profile dialog
@@ -863,7 +818,6 @@ class MainActivity :
         val isConnectionsRoute = currentRootRoute == Screen.Connections.route
         val isGroupsRoute = currentRootRoute == Screen.Groups.route
         val isLogRoute = currentRootRoute == Screen.Log.route
-        val isUSBIPRoute = currentRoute == Screen.Tools.route || currentRoute?.startsWith("tools/usbip") == true
 
         val isSubScreen = isSettingsSubScreen || isToolsSubScreen || isConnectionsDetail || isProfileRoute
         // Get LogViewModel instance if we're on the Log screen
@@ -905,58 +859,25 @@ class MainActivity :
         val taildropSendSessions by TaildropSendManager.sessions.collectAsState()
         val taildropFailedCount = taildropSendSessions.count { it.errorMessage != null }
 
-        val usbIPStatusViewModel: USBIPStatusViewModel = viewModel()
-        LaunchedEffect(usbIPStatusViewModel, isUSBIPRoute, currentServiceStatus) {
-            usbIPStatusViewModel.updateRouteState(isUSBIPRoute, currentServiceStatus)
-        }
+        val usbIPStatusViewModel: USBIPStatusViewModel? = if (isToolsRoute) viewModel() else null
+        val vpnStatusViewModel: VPNStatusViewModel? = if (isToolsRoute) viewModel() else null
 
-        val openConnectStatusViewModel: OpenConnectStatusViewModel? =
-            if (isToolsRoute) {
-                viewModel()
-            } else {
-                null
+        if (isRemote || currentServiceStatus == Status.Started) {
+            DisposableEffect(remoteServer?.id) {
+                tailscaleStatusViewModel.subscribe()
+                onDispose { tailscaleStatusViewModel.cancel() }
             }
-
-        val openVPNStatusViewModel: OpenVPNStatusViewModel? =
-            if (isToolsRoute) {
-                viewModel()
-            } else {
-                null
-            }
-
-        val statusTargetActive = remoteServer != null || currentServiceStatus == Status.Started
-        val subscribeStatus = {
-            tailscaleStatusViewModel.subscribe()
-            usbIPStatusViewModel?.subscribe()
-            openConnectStatusViewModel?.subscribe()
-            openVPNStatusViewModel?.subscribe()
-        }
-        val cancelStatus = {
-            tailscaleStatusViewModel.cancel()
-            usbIPStatusViewModel?.cancel()
-            openConnectStatusViewModel?.cancel()
-            openVPNStatusViewModel?.cancel()
-        }
-        LaunchedEffect(remoteServer?.id) {
-            cancelStatus()
-            if (statusTargetActive) {
-                subscribeStatus()
+            DisposableEffect(remoteServer?.id, usbIPStatusViewModel, vpnStatusViewModel) {
+                usbIPStatusViewModel?.subscribe()
+                vpnStatusViewModel?.subscribe()
+                onDispose {
+                    usbIPStatusViewModel?.cancel()
+                    vpnStatusViewModel?.cancel()
+                }
             }
         }
-        LaunchedEffect(
-            statusTargetActive,
-            usbIPStatusViewModel,
-            openConnectStatusViewModel,
-            openVPNStatusViewModel,
-        ) {
-            if (statusTargetActive) {
-                subscribeStatus()
-            } else {
-                cancelStatus()
-            }
-        }
-        val showGroupsInNav = dashboardUiState.hasGroups
         val connectionsAvailable = if (isRemote) remoteConnected else currentServiceStatus == Status.Started
+        val showGroupsInNav = dashboardUiState.hasGroups
 
         val railScreens =
             buildList {
@@ -987,10 +908,8 @@ class MainActivity :
             }
 
         val pendingRoute = pendingNavigationRoute.value
-        val navigationReady = navBackStackEntry != null
-        LaunchedEffect(pendingRoute, navigationReady) {
-            // NavHost is composed inside Scaffold and may not have installed its graph yet.
-            if (pendingRoute != null && navigationReady) {
+        if (pendingRoute != null && navBackStackEntry != null) {
+            LaunchedEffect(pendingRoute) {
                 navController.navigate(pendingRoute) {
                     launchSingleTop = true
                 }
@@ -1025,10 +944,6 @@ class MainActivity :
 
                     is UiEvent.RequestStartService -> {
                         startService()
-                    }
-
-                    is UiEvent.RequestReconnectService -> {
-                        connection.reconnect()
                     }
 
                     is UiEvent.EditProfile -> {
@@ -1080,8 +995,7 @@ class MainActivity :
                         tailscaleStatusViewModel = tailscaleStatusViewModel,
                         tailscaleSSHSharedViewModel = tailscaleSSHSharedViewModel,
                         usbIPStatusViewModel = usbIPStatusViewModel,
-                        openConnectStatusViewModel = openConnectStatusViewModel,
-                        openVPNStatusViewModel = openVPNStatusViewModel,
+                        vpnStatusViewModel = vpnStatusViewModel,
                         modifier = Modifier.fillMaxSize(),
                     )
                     if (!useNavigationRail) {
@@ -1412,9 +1326,6 @@ class MainActivity :
                     }
                 },
             )
-            val groupsUiState by groupsViewModel.uiState.collectAsState()
-            val allCollapsed = groupsUiState.expandedGroups.isEmpty()
-
             ModalBottomSheet(
                 onDismissRequest = { showGroupsSheet = false },
                 sheetState = groupsSheetState,
@@ -1431,7 +1342,7 @@ class MainActivity :
                         serviceStatus = currentServiceStatus,
                         commandClient = dashboardViewModel.commandClient,
                         viewModel = groupsViewModel,
-                        listHeaderContent = {
+                        listHeaderContent = { hasGroups, allCollapsed ->
                             Row(
                                 modifier =
                                 Modifier
@@ -1446,7 +1357,7 @@ class MainActivity :
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
-                                if (groupsUiState.groups.isNotEmpty()) {
+                                if (hasGroups) {
                                     IconButton(onClick = { groupsViewModel.toggleAllGroups() }) {
                                         Icon(
                                             imageVector = if (allCollapsed) {
@@ -1475,26 +1386,16 @@ class MainActivity :
         if (showConnectionsSheet && !useNavigationRail) {
             val connectionsSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             val connectionsViewModel: ConnectionsViewModel = viewModel()
-            val connectionsUiState by connectionsViewModel.uiState.collectAsState()
             var selectedConnectionId by remember { mutableStateOf<String?>(null) }
-            val selectedConnection = connectionsUiState.allConnections.find { it.id == selectedConnectionId }
-            var cachedConnection by remember { mutableStateOf<Connection?>(null) }
-            if (selectedConnection != null) {
-                cachedConnection = selectedConnection
-            } else if (selectedConnectionId != null && cachedConnection?.isActive == true) {
-                cachedConnection = cachedConnection?.copy(closedAt = System.currentTimeMillis())
-            }
-            val displayConnection = if (selectedConnectionId != null) cachedConnection else null
 
-            DisposableEffect(connectionsViewModel) {
+            LaunchedEffect(Unit) {
                 connectionsViewModel.setVisible(true)
+            }
+
+            DisposableEffect(Unit) {
                 onDispose {
                     connectionsViewModel.setVisible(false)
                 }
-            }
-
-            BackHandler(enabled = selectedConnectionId != null) {
-                selectedConnectionId = null
             }
 
             ModalBottomSheet(
@@ -1511,7 +1412,11 @@ class MainActivity :
                         .fillMaxWidth()
                         .fillMaxHeight(),
                 ) {
+                    val displayConnection = selectedConnectionId?.let { rememberConnectionDetails(connectionsViewModel, it) }
                     if (displayConnection != null) {
+                        BackHandler {
+                            selectedConnectionId = null
+                        }
                         ConnectionDetailsScreen(
                             connection = displayConnection,
                             onBack = { selectedConnectionId = null },

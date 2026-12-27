@@ -92,16 +92,11 @@ fun PowerReportDetailScreen(navController: NavController, reportId: String) {
         }
     }
 
-    LaunchedEffect(report?.id) {
-        isLoading = true
-        files = if (report != null) {
-            withContext(Dispatchers.IO) {
-                PowerReportManager.availableFiles(report)
-            }
-        } else {
-            emptyList()
-        }
+    LaunchedEffect(report) {
         if (report != null) {
+            withContext(Dispatchers.IO) {
+                files = PowerReportManager.availableFiles(report)
+            }
             PowerReportManager.markAsRead(report)
         }
         isLoading = false
@@ -113,8 +108,8 @@ fun PowerReportDetailScreen(navController: NavController, reportId: String) {
         reportId
     }
 
-    val hasConfig = files.any { it.kind == PowerReportFile.Kind.CONFIG }
-    val hasLog = files.any { it.kind == PowerReportFile.Kind.GO_LOG }
+    val hasConfig = report != null && PowerReportManager.hasConfigFile(report)
+    val hasLog = report != null && PowerReportManager.hasLogFile(report)
 
     fun shareReport(includeConfig: Boolean, includeLog: Boolean, useAgeEncryption: Boolean) {
         val currentReport = report ?: return
@@ -290,14 +285,11 @@ fun PowerReportMetadataScreen(navController: NavController, reportId: String) {
     var entries by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
 
-    LaunchedEffect(report?.id) {
-        isLoading = true
-        entries = if (report != null) {
+    LaunchedEffect(report) {
+        if (report != null) {
             withContext(Dispatchers.IO) {
-                loadPowerMetadataEntries(report)
+                entries = loadPowerMetadataEntries(report)
             }
-        } else {
-            emptyList()
         }
         isLoading = false
     }
@@ -402,22 +394,15 @@ fun PowerReportFileContentScreen(navController: NavController, reportId: String,
 
     val kind = runCatching { PowerReportFile.Kind.valueOf(fileKind) }.getOrNull()
 
-    LaunchedEffect(report?.id, kind) {
-        isLoading = true
-        val loadedFile = if (report != null && kind != null) {
+    LaunchedEffect(report, kind) {
+        if (report != null && kind != null) {
             withContext(Dispatchers.IO) {
                 val file = PowerReportManager.availableFiles(report).find { it.kind == kind }
-                file?.let { it.displayName to PowerReportManager.loadFileContent(it) }
+                if (file != null) {
+                    displayName = file.displayName
+                    content = PowerReportManager.loadFileContent(file)
+                }
             }
-        } else {
-            null
-        }
-        if (loadedFile != null) {
-            displayName = loadedFile.first
-            content = loadedFile.second
-        } else {
-            displayName = fileKind
-            content = ""
         }
         isLoading = false
     }

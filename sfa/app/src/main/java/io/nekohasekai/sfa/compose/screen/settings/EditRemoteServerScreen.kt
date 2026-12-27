@@ -42,11 +42,10 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavController
-import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.RemoteConnectionOptions
+import io.nekohasekai.libbox.newStandaloneRemoteCommandClient
 import io.nekohasekai.sfa.R
-import io.nekohasekai.sfa.compose.theme.ServiceError
-import io.nekohasekai.sfa.compose.theme.ServiceRunning
+import io.nekohasekai.sfa.compose.theme.LocalStatusColors
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
 import io.nekohasekai.sfa.database.RemoteServer
@@ -108,18 +107,19 @@ fun EditRemoteServerScreen(navController: NavController, serverId: Long = -1L) {
             delay(300)
         }
         val reachable = withContext(Dispatchers.IO) {
-            var client: io.nekohasekai.libbox.CommandClient? = null
             try {
-                val options = RemoteConnectionOptions()
-                options.setURL(RemoteServer.connectURL(url))
-                options.secret = secret
-                client = Libbox.newStandaloneRemoteCommandClient(options)
-                client.getStartedAt()
-                true
+                checkNotNull(
+                    newStandaloneRemoteCommandClient(RemoteConnectionOptions(RemoteServer.connectURL(url), secret)),
+                ).use { client ->
+                    try {
+                        client.getStartedAt()
+                        true
+                    } finally {
+                        runCatching { client.disconnect() }
+                    }
+                }
             } catch (_: Exception) {
                 false
-            } finally {
-                runCatching { client?.disconnect() }
             }
         }
         probeState = if (reachable) ProbeState.Available else ProbeState.Unavailable
@@ -239,9 +239,9 @@ fun EditRemoteServerScreen(navController: NavController, serverId: Long = -1L) {
                             .clip(CircleShape)
                             .background(
                                 if (probeState == ProbeState.Available) {
-                                    ServiceRunning
+                                    LocalStatusColors.current.good
                                 } else {
-                                    ServiceError
+                                    MaterialTheme.colorScheme.error
                                 },
                             ),
                     )
@@ -257,8 +257,8 @@ fun EditRemoteServerScreen(navController: NavController, serverId: Long = -1L) {
                     ),
                     color =
                     when (probeState) {
-                        ProbeState.Available -> ServiceRunning
-                        ProbeState.Unavailable -> ServiceError
+                        ProbeState.Available -> LocalStatusColors.current.good
+                        ProbeState.Unavailable -> MaterialTheme.colorScheme.error
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     style = MaterialTheme.typography.bodySmall,

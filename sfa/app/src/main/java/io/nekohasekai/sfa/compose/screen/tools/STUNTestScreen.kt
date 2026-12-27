@@ -46,8 +46,20 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
-import io.nekohasekai.libbox.Libbox
+import io.nekohasekai.libbox.NATFilteringAddressAndPortDependent
+import io.nekohasekai.libbox.NATFilteringAddressDependent
+import io.nekohasekai.libbox.NATFilteringEndpointIndependent
+import io.nekohasekai.libbox.NATMappingAddressAndPortDependent
+import io.nekohasekai.libbox.NATMappingAddressDependent
+import io.nekohasekai.libbox.NATMappingEndpointIndependent
+import io.nekohasekai.libbox.STUNPhaseBinding
+import io.nekohasekai.libbox.STUNPhaseDone
+import io.nekohasekai.libbox.STUNPhaseNATFiltering
+import io.nekohasekai.libbox.STUNPhaseNATMapping
+import io.nekohasekai.libbox.formatNATFiltering
+import io.nekohasekai.libbox.formatNATMapping
 import io.nekohasekai.sfa.R
+import io.nekohasekai.sfa.compose.theme.LocalStatusColors
 import io.nekohasekai.sfa.compose.topbar.LocalScaffoldPadding
 import io.nekohasekai.sfa.compose.topbar.OverrideTopBar
 import io.nekohasekai.sfa.constant.Status
@@ -228,7 +240,7 @@ fun STUNTestScreen(
                     ResultItem(
                         label = stringResource(R.string.stun_external_address),
                         value = state.externalAddr.ifEmpty { null },
-                        isActive = state.phase == Libbox.STUNPhaseBinding.toInt(),
+                        isActive = state.phase == STUNPhaseBinding,
                         isRunning = state.isRunning,
                     )
                     HorizontalDivider(
@@ -237,10 +249,10 @@ fun STUNTestScreen(
                     ResultItem(
                         label = stringResource(R.string.stun_latency),
                         value = if (state.latencyMs > 0) "${state.latencyMs} ms" else null,
-                        isActive = state.phase == Libbox.STUNPhaseBinding.toInt(),
+                        isActive = state.phase == STUNPhaseBinding,
                         isRunning = state.isRunning,
                     )
-                    if (state.phase == Libbox.STUNPhaseDone.toInt() && !state.natTypeSupported) {
+                    if (state.phase == STUNPhaseDone && !state.natTypeSupported) {
                         HorizontalDivider(
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                         )
@@ -256,8 +268,8 @@ fun STUNTestScreen(
                         )
                         ResultItem(
                             label = stringResource(R.string.stun_nat_mapping),
-                            value = if (state.natMapping > 0) Libbox.formatNATMapping(state.natMapping) else null,
-                            isActive = state.phase == Libbox.STUNPhaseNATMapping.toInt(),
+                            value = if (state.natMapping > 0) formatNATMapping(state.natMapping) else null,
+                            isActive = state.phase == STUNPhaseNATMapping,
                             isRunning = state.isRunning,
                             valueColor = if (state.natMapping > 0) natMappingColor(state.natMapping) else null,
                         )
@@ -266,8 +278,8 @@ fun STUNTestScreen(
                         )
                         ResultItem(
                             label = stringResource(R.string.stun_nat_filtering),
-                            value = if (state.natFiltering > 0) Libbox.formatNATFiltering(state.natFiltering) else null,
-                            isActive = state.phase == Libbox.STUNPhaseNATFiltering.toInt(),
+                            value = if (state.natFiltering > 0) formatNATFiltering(state.natFiltering) else null,
+                            isActive = state.phase == STUNPhaseNATFiltering,
                             isRunning = state.isRunning,
                             valueColor = if (state.natFiltering > 0) natFilteringColor(state.natFiltering) else null,
                         )
@@ -278,17 +290,19 @@ fun STUNTestScreen(
     }
 }
 
+@Composable
 private fun natMappingColor(value: Int): Color = when (value) {
-    Libbox.NATMappingEndpointIndependent.toInt() -> Color.Green
-    Libbox.NATMappingAddressDependent.toInt() -> Color.Yellow
-    Libbox.NATMappingAddressAndPortDependent.toInt() -> Color.Red
+    NATMappingEndpointIndependent -> LocalStatusColors.current.good
+    NATMappingAddressDependent -> LocalStatusColors.current.medium
+    NATMappingAddressAndPortDependent -> LocalStatusColors.current.bad
     else -> Color.Unspecified
 }
 
+@Composable
 private fun natFilteringColor(value: Int): Color = when (value) {
-    Libbox.NATFilteringEndpointIndependent.toInt() -> Color.Green
-    Libbox.NATFilteringAddressDependent.toInt() -> Color.Yellow
-    Libbox.NATFilteringAddressAndPortDependent.toInt() -> Color.Red
+    NATFilteringEndpointIndependent -> LocalStatusColors.current.good
+    NATFilteringAddressDependent -> LocalStatusColors.current.medium
+    NATFilteringAddressAndPortDependent -> LocalStatusColors.current.bad
     else -> Color.Unspecified
 }
 

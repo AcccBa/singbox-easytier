@@ -7,16 +7,8 @@ import io.nekohasekai.libbox.USBIPServerStatusSubscription
 import io.nekohasekai.libbox.USBIPServerStatusUpdate
 import io.nekohasekai.libbox.USBSharedDevice
 import io.nekohasekai.sfa.compose.base.BaseViewModel
-import io.nekohasekai.sfa.constant.Status
-import io.nekohasekai.sfa.utils.AppLifecycleObserver
 import io.nekohasekai.sfa.utils.CommandTarget
-import io.nekohasekai.sfa.utils.RemoteControlManager
-import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.GlobalScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 data class UsbSharedInterfaceData(
@@ -51,6 +43,7 @@ data class UsbSharedDeviceData(
 
 data class UsbipServerData(
     val serverTag: String,
+    val readOnly: Boolean,
     val devices: List<UsbSharedDeviceData>,
 )
 
@@ -67,127 +60,65 @@ class USBIPStatusViewModel : BaseViewModel<USBIPStatusState, Nothing>() {
     @Volatile
     private var subscription: USBIPServerStatusSubscription? = null
 
-    @Volatile
-    private var subscriptionGeneration = 0L
-
-    private val routeActiveFlow = MutableStateFlow(false)
-    private val serviceStatusFlow = MutableStateFlow(Status.Stopped)
-
     override fun createInitialState() = USBIPStatusState()
-
-    init {
-        viewModelScope.launch {
-            combine(
-                AppLifecycleObserver.isForeground,
-                RemoteControlManager.remoteServer,
-                routeActiveFlow,
-                serviceStatusFlow,
-            ) { foreground, remoteServer, routeActive, status ->
-                SubscriptionTarget(
-                    active = foreground && routeActive && (remoteServer != null || status == Status.Started),
-                    remoteServerId = remoteServer?.id,
-                )
-            }.distinctUntilChanged().collect { target ->
-                cancel()
-                if (target.active) {
-                    subscribe()
-                }
-            }
-        }
-    }
-
-    private data class SubscriptionTarget(val active: Boolean, val remoteServerId: Long?)
-
-    fun updateRouteState(active: Boolean, status: Status) {
-        routeActiveFlow.value = active
-        serviceStatusFlow.value = status
-    }
 
     fun subscribe() {
         if (currentState.isSubscribed) return
-        val generation = ++subscriptionGeneration
         updateState { copy(isSubscribed = true) }
 
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val client = CommandTarget.standaloneClient()
-                if (client.getAPIVersion() < MIN_API_VERSION_USBIP) {
-                    viewModelScope.launch {
-                        if (!isCurrentSubscription(generation)) return@launch
-                        updateState { copy(servers = emptyList(), isSubscribed = false) }
-                        subscription = null
+                val session = CommandTarget.useStandaloneClient { client ->
+                    if (client.getAPIVersion() < MIN_API_VERSION_USBIP) {
+                        viewModelScope.launch {
+                            updateState { copy(servers = emptyList(), isSubscribed = false) }
+                            subscription = null
+                        }
+                        return@launch
                     }
-                    return@launch
-                }
-                val newSubscription =
                     client.subscribeUSBIPServerStatus(
                         object : USBIPServerStatusHandler {
                             override fun onStatusUpdate(status: USBIPServerStatusUpdate) {
                                 val servers = convertUpdate(status)
                                 viewModelScope.launch {
-                                    if (!isCurrentSubscription(generation)) return@launch
+                                    if (!currentState.isSubscribed) return@launch
                                     updateState { copy(servers = servers) }
                                 }
                             }
 
                             override fun onError(message: String) {
                                 viewModelScope.launch {
-                                    if (!isCurrentSubscription(generation)) return@launch
+                                    if (!currentState.isSubscribed) return@launch
                                     updateState { copy(servers = emptyList(), isSubscribed = false) }
+                                    val current = subscription
                                     subscription = null
+                                    runCatching { current?.use { it.goClose() } }
                                     sendErrorMessage(message)
                                 }
                             }
                         },
                     )
-                setCurrentSubscription(generation, newSubscription)
+                }
+                if (!currentState.isSubscribed) {
+                    runCatching { session?.use { it.goClose() } }
+                    return@launch
+                }
+                subscription = session
             } catch (_: Exception) {
                 viewModelScope.launch {
-                    if (!isCurrentSubscription(generation)) return@launch
                     updateState { copy(servers = emptyList(), isSubscribed = false) }
+                    val current = subscription
                     subscription = null
+                    runCatching { current?.use { it.goClose() } }
                 }
             }
         }
     }
 
-    private fun isCurrentSubscription(generation: Long): Boolean = subscriptionGeneration == generation && currentState.isSubscribed
-
-    @OptIn(DelicateCoroutinesApi::class)
-    private fun closeSubscription(currentSubscription: USBIPServerStatusSubscription) {
-        GlobalScope.launch(Dispatchers.IO) {
-            runCatching {
-                currentSubscription.close()
-            }
-        }
-    }
-
-    private fun closeSubscription() {
-        val currentSubscription = subscription ?: return
-        subscription = null
-        closeSubscription(currentSubscription)
-    }
-
-    private fun setCurrentSubscription(
-        generation: Long,
-        newSubscription: USBIPServerStatusSubscription,
-    ) {
-        if (!isCurrentSubscription(generation)) {
-            closeSubscription(newSubscription)
-            return
-        }
-        subscription = newSubscription
-        if (!isCurrentSubscription(generation)) {
-            if (subscription === newSubscription) {
-                subscription = null
-            }
-            closeSubscription(newSubscription)
-        }
-    }
-
     fun cancel() {
-        subscriptionGeneration++
-        closeSubscription()
+        val current = subscription
+        subscription = null
+        runCatching { current?.use { it.goClose() } }
         updateState { copy(servers = emptyList(), isSubscribed = false) }
     }
 
@@ -198,57 +129,39 @@ class USBIPStatusViewModel : BaseViewModel<USBIPStatusState, Nothing>() {
         super.onCleared()
     }
 
-    private fun convertUpdate(status: USBIPServerStatusUpdate): List<UsbipServerData> {
-        val servers = mutableListOf<UsbipServerData>()
-        val iterator = status.servers()
-        while (iterator.hasNext()) {
-            servers.add(convertServer(iterator.next()))
-        }
-        return servers
-    }
+    private fun convertUpdate(status: USBIPServerStatusUpdate): List<UsbipServerData> = status.servers.map(::convertServer)
 
-    private fun convertServer(server: USBIPServerStatus): UsbipServerData {
-        val devices = mutableListOf<UsbSharedDeviceData>()
-        val iterator = server.devices()
-        while (iterator.hasNext()) {
-            devices.add(convertDevice(iterator.next()))
-        }
-        return UsbipServerData(serverTag = server.serverTag, devices = devices)
-    }
+    private fun convertServer(server: USBIPServerStatus): UsbipServerData = UsbipServerData(
+        serverTag = server.serverTag,
+        readOnly = server.readOnly,
+        devices = server.devices.map(::convertDevice),
+    )
 
-    private fun convertDevice(device: USBSharedDevice): UsbSharedDeviceData {
-        val interfaces = mutableListOf<UsbSharedInterfaceData>()
-        val iterator = device.interfaces()
-        while (iterator.hasNext()) {
-            val iface = iterator.next()
-            interfaces.add(
-                UsbSharedInterfaceData(
-                    interfaceClass = iface.interfaceClass,
-                    interfaceSubClass = iface.interfaceSubClass,
-                    interfaceProtocol = iface.interfaceProtocol,
-                ),
+    private fun convertDevice(device: USBSharedDevice): UsbSharedDeviceData = UsbSharedDeviceData(
+        busId = device.busID,
+        stableId = device.stableID,
+        backend = device.backend,
+        state = device.state,
+        deviceId = device.deviceID,
+        busNum = device.busNum,
+        devNum = device.devNum,
+        speed = device.speed,
+        vendorId = device.vendorID,
+        productId = device.productID,
+        bcdDevice = device.bcdDevice,
+        deviceClass = device.deviceClass,
+        deviceSubClass = device.deviceSubClass,
+        deviceProtocol = device.deviceProtocol,
+        configurationValue = device.configurationValue,
+        numConfigurations = device.numConfigurations,
+        serial = device.serial,
+        product = device.product,
+        interfaces = device.interfaces.map { iface ->
+            UsbSharedInterfaceData(
+                interfaceClass = iface.interfaceClass,
+                interfaceSubClass = iface.interfaceSubClass,
+                interfaceProtocol = iface.interfaceProtocol,
             )
-        }
-        return UsbSharedDeviceData(
-            busId = device.busID,
-            stableId = device.stableID,
-            backend = device.backend,
-            state = device.state,
-            deviceId = device.deviceID,
-            busNum = device.busNum,
-            devNum = device.devNum,
-            speed = device.speed,
-            vendorId = device.vendorID,
-            productId = device.productID,
-            bcdDevice = device.getBCDDevice(),
-            deviceClass = device.deviceClass,
-            deviceSubClass = device.deviceSubClass,
-            deviceProtocol = device.deviceProtocol,
-            configurationValue = device.configurationValue,
-            numConfigurations = device.numConfigurations,
-            serial = device.serial,
-            product = device.product,
-            interfaces = interfaces,
-        )
-    }
+        },
+    )
 }

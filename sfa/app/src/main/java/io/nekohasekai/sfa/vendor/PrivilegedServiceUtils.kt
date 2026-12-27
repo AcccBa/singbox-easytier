@@ -3,6 +3,8 @@ package io.nekohasekai.sfa.vendor
 import android.content.IIntentSender
 import android.content.Intent
 import android.content.IntentSender
+import android.content.pm.IPackageInstaller
+import android.content.pm.IPackageInstallerSession
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.os.Build
@@ -12,6 +14,7 @@ import android.os.ParcelFileDescriptor
 import android.system.Os
 import io.nekohasekai.sfa.BuildConfig
 import java.io.IOException
+import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -36,15 +39,10 @@ object PrivilegedServiceUtils {
         )
     }
     private val getPackageInstallerMethod by lazy { iPackageManagerClass.getMethod("getPackageInstaller") }
-    private val iPackageInstallerClass by lazy { getPackageInstallerMethod.returnType }
-    private val openSessionMethod by lazy {
-        iPackageInstallerClass.getMethod("openSession", Int::class.javaPrimitiveType)
-    }
-    private val iPackageInstallerSessionClass by lazy { openSessionMethod.returnType }
 
     private val packageInstallerCtorS by lazy {
         PackageInstaller::class.java.getConstructor(
-            iPackageInstallerClass,
+            IPackageInstaller::class.java,
             String::class.java,
             String::class.java,
             Int::class.javaPrimitiveType,
@@ -52,13 +50,13 @@ object PrivilegedServiceUtils {
     }
     private val packageInstallerCtorPre by lazy {
         PackageInstaller::class.java.getConstructor(
-            iPackageInstallerClass,
+            IPackageInstaller::class.java,
             String::class.java,
             Int::class.javaPrimitiveType,
         )
     }
     private val sessionCtor by lazy {
-        PackageInstaller.Session::class.java.getConstructor(iPackageInstallerSessionClass)
+        PackageInstaller.Session::class.java.getConstructor(IPackageInstallerSession::class.java)
     }
     private val intentSenderCtor by lazy {
         IntentSender::class.java.getConstructor(IIntentSender::class.java)
@@ -79,10 +77,14 @@ object PrivilegedServiceUtils {
 
     fun getInstalledPackages(flags: Int, userId: Int): List<PackageInfo> {
         val iPackageManager = getPackageManager()
-        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            getInstalledPackagesMethodLong.invoke(iPackageManager, flags.toLong(), userId)
-        } else {
-            getInstalledPackagesMethodInt.invoke(iPackageManager, flags, userId)
+        val result = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                getInstalledPackagesMethodLong.invoke(iPackageManager, flags.toLong(), userId)
+            } else {
+                getInstalledPackagesMethodInt.invoke(iPackageManager, flags, userId)
+            }
+        } catch (e: InvocationTargetException) {
+            throw e.cause ?: e
         }
         return extractPackageList(result)
     }
@@ -105,8 +107,9 @@ object PrivilegedServiceUtils {
         installFlagsField.setInt(params, installFlagsField.getInt(params) or 2)
         val sessionId = packageInstaller.createSession(params)
 
-        val iSession = openSessionMethod.invoke(iPackageInstaller, sessionId)
-            ?: throw IllegalStateException("IPackageInstallerSession is null")
+        val iSession = IPackageInstallerSession.Stub.asInterface(
+            iPackageInstaller.openSession(sessionId).asBinder(),
+        )
         val session = createSession(iSession)
 
         try {
@@ -140,14 +143,14 @@ object PrivilegedServiceUtils {
         }
     }
 
-    private fun getPackageInstaller(): Any {
+    private fun getPackageInstaller(): IPackageInstaller {
         val iPackageManager = getPackageManager()
-        return getPackageInstallerMethod.invoke(iPackageManager)
-            ?: throw IllegalStateException("IPackageInstaller is null")
+        val installer = getPackageInstallerMethod.invoke(iPackageManager) as IPackageInstaller
+        return IPackageInstaller.Stub.asInterface(installer.asBinder())
     }
 
     private fun createPackageInstaller(
-        installer: Any,
+        installer: IPackageInstaller,
         installerPackageName: String,
         installerAttributionTag: String?,
         userId: Int,
@@ -157,7 +160,7 @@ object PrivilegedServiceUtils {
         packageInstallerCtorPre.newInstance(installer, installerPackageName, userId)
     }
 
-    private fun createSession(session: Any): PackageInstaller.Session = sessionCtor.newInstance(session)
+    private fun createSession(session: IPackageInstallerSession): PackageInstaller.Session = sessionCtor.newInstance(session)
 
     private fun createIntentSender(onResult: (Intent) -> Unit): IntentSender {
         val sender = object : IIntentSender.Stub() {

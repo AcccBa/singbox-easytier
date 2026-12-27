@@ -2,6 +2,7 @@ package io.nekohasekai.sfa.xposed.hooks.hidevpn
 
 import android.net.ConnectivityManager
 import android.net.NetworkInfo
+import de.robv.android.xposed.XposedHelpers
 import io.nekohasekai.sfa.xposed.VpnSanitizer
 import io.nekohasekai.sfa.xposed.hooks.SafeMethodHook
 
@@ -11,7 +12,7 @@ class HookConnectivityManagerConnectivityAction(private val helper: Connectivity
     }
 
     fun install() {
-        helper.api.findAndHookMethod(
+        XposedHelpers.findAndHookMethod(
             helper.cls,
             "sendGeneralBroadcast",
             NetworkInfo::class.java,
@@ -20,13 +21,12 @@ class HookConnectivityManagerConnectivityAction(private val helper: Connectivity
                 override fun beforeHook(param: MethodHookParam) {
                     val info = param.args[0] as? NetworkInfo ?: return
                     if (info.type != ConnectivityManager.TYPE_VPN) return
-                    val service = param.thisObject ?: return
-                    val defaultNai = helper.api.callMethod(service, "getDefaultNetwork")
+                    val defaultNai = XposedHelpers.callMethod(param.thisObject, "getDefaultNetwork")
                         ?: return
                     if (helper.isVpnNai(defaultNai)) {
                         return
                     }
-                    val replacement = helper.api.getObjectField(defaultNai, "networkInfo") as? NetworkInfo
+                    val replacement = XposedHelpers.getObjectField(defaultNai, "networkInfo") as? NetworkInfo
                         ?: return
                     param.args[0] = VpnSanitizer.cloneNetworkInfo(replacement)
                 }

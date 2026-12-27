@@ -93,16 +93,11 @@ fun OOMReportDetailScreen(navController: NavController, reportId: String) {
         }
     }
 
-    LaunchedEffect(report?.id) {
-        isLoading = true
-        files = if (report != null) {
-            withContext(Dispatchers.IO) {
-                OOMReportManager.availableFiles(report)
-            }
-        } else {
-            emptyList()
-        }
+    LaunchedEffect(report) {
         if (report != null) {
+            withContext(Dispatchers.IO) {
+                files = OOMReportManager.availableFiles(report)
+            }
             OOMReportManager.markAsRead(report)
         }
         isLoading = false
@@ -114,8 +109,8 @@ fun OOMReportDetailScreen(navController: NavController, reportId: String) {
         reportId
     }
 
-    val hasConfig = files.any { it.kind == OOMReportFile.Kind.CONFIG }
-    val hasLog = files.any { it.kind == OOMReportFile.Kind.GO_LOG }
+    val hasConfig = report != null && OOMReportManager.hasConfigFile(report)
+    val hasLog = report != null && OOMReportManager.hasLogFile(report)
 
     fun shareReport(includeConfig: Boolean, includeLog: Boolean, useAgeEncryption: Boolean) {
         val currentReport = report ?: return
@@ -291,14 +286,11 @@ fun OOMReportMetadataScreen(navController: NavController, reportId: String) {
     var entries by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
 
-    LaunchedEffect(report?.id) {
-        isLoading = true
-        entries = if (report != null) {
+    LaunchedEffect(report) {
+        if (report != null) {
             withContext(Dispatchers.IO) {
-                loadOOMMetadataEntries(report)
+                entries = loadOOMMetadataEntries(report)
             }
-        } else {
-            emptyList()
         }
         isLoading = false
     }
@@ -403,22 +395,15 @@ fun OOMReportFileContentScreen(navController: NavController, reportId: String, f
 
     val kind = runCatching { OOMReportFile.Kind.valueOf(fileKind) }.getOrNull()
 
-    LaunchedEffect(report?.id, kind) {
-        isLoading = true
-        val loadedFile = if (report != null && kind != null) {
+    LaunchedEffect(report, kind) {
+        if (report != null && kind != null) {
             withContext(Dispatchers.IO) {
                 val file = OOMReportManager.availableFiles(report).find { it.kind == kind }
-                file?.let { it.displayName to OOMReportManager.loadFileContent(it) }
+                if (file != null) {
+                    displayName = file.displayName
+                    content = OOMReportManager.loadFileContent(file)
+                }
             }
-        } else {
-            null
-        }
-        if (loadedFile != null) {
-            displayName = loadedFile.first
-            content = loadedFile.second
-        } else {
-            displayName = fileKind
-            content = ""
         }
         isLoading = false
     }
