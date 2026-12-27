@@ -276,9 +276,6 @@
     <string name="check_update_automatic">자동 업데이트 확인</string>
     <string name="check_update_prompt_play">**Play 스토어**에서 자동 업데이트 확인을 켜겠습니까?</string>
     <string name="check_update_prompt_github">**GitHub**에서 자동 업데이트 확인을 켜겠습니까?</string>
-    <string name="update_source">업데이트 소스</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">GitHub 토큰</string>
     <string name="github_token_description">더 높은 GitHub API 속도 제한 받기</string>
     <string name="update_track">업데이트 채널</string>
@@ -292,18 +289,6 @@
     <string name="new_version_available">새로운 버전 사용 가능: %s</string>
     <string name="auto_update">자동 업데이트</string>
     <string name="auto_update_description">백그라운드에서 업데이트를 자동으로 다운로드하고 설치</string>
-    <string name="fdroid_mirror">F-Droid 미러</string>
-    <string name="fdroid_mirror_test_all">지연 시간으로 자동 선택</string>
-    <string name="fdroid_mirror_testing">테스트 중…</string>
-    <string name="fdroid_mirror_latency">%dms</string>
-    <string name="fdroid_mirror_failed">실패</string>
-    <string name="fdroid_mirror_add">미러 추가</string>
-    <string name="fdroid_mirror_name_hint">이름</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">사용자 설정</string>
-    <string name="fdroid_mirror_invalid_url">유효하지 않은 URL</string>
-    <string name="fdroid_mirror_add_action">추가</string>
-    <string name="fdroid_mirror_delete">삭제</string>
 
     <!-- Silent Install -->
     <string name="silent_install">자동 설치</string>
@@ -587,7 +572,7 @@
     <string name="report_with_log">로그 포함</string>
     <string name="report_share_privacy_warning">로그와 구성 파일에는 개인적인 내용이 포함될 수 있으므로 공개해서는 안 됩니다.</string>
     <string name="report_share_privacy_warning_config">구성 파일에는 개인적인 내용이 포함될 수 있으므로 공개해서는 안 됩니다.</string>
-    <string name="report_with_age_encryption">Project S용 age로 암호화</string>
+    <string name="report_with_age_encryption">reF1nd용 age로 암호화</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age)는 현대적이고 안전한 비대칭 암호화 도구입니다. 켜면 zip 파일이 이 프로젝트의 공개 키로 암호화되므로 GitHub 이슈 등에 공개적으로 게시할 수 있습니다.</string>
     <string name="report_metadata">메타데이터</string>
     <string name="report_configuration">구성</string>

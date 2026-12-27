@@ -206,6 +206,7 @@
     <string name="disable_deprecated_warnings">停用棄用警告</string>
     <string name="cache_size">快取大小</string>
     <string name="clear_cache">清除快取</string>
+    <string name="hide_from_recent_tasks">隱藏最近使用的應用程式卡片</string>
     <string name="notification_settings">通知</string>
     <string name="enable_notification">啟用通知</string>
     <string name="dynamic_notification">在通知中顯示即時網速</string>
@@ -287,23 +288,8 @@
     <string name="new_version_available">有新版本可用：%s</string>
     <string name="auto_update">自動更新</string>
     <string name="auto_update_description">在背景自動下載並安裝更新</string>
-    <string name="update_source">更新來源</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">GitHub Token</string>
     <string name="github_token_description">取得更高的 GitHub API 速率限制</string>
-    <string name="fdroid_mirror">F-Droid 鏡像</string>
-    <string name="fdroid_mirror_test_all">依延遲自動選擇</string>
-    <string name="fdroid_mirror_testing">測試中…</string>
-    <string name="fdroid_mirror_latency">%d ms</string>
-    <string name="fdroid_mirror_failed">失敗</string>
-    <string name="fdroid_mirror_add">新增鏡像</string>
-    <string name="fdroid_mirror_name_hint">名稱</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">自訂</string>
-    <string name="fdroid_mirror_invalid_url">無效的 URL</string>
-    <string name="fdroid_mirror_add_action">新增</string>
-    <string name="fdroid_mirror_delete">刪除</string>
 
     <!-- Silent Install -->
     <string name="silent_install">靜默安裝</string>
@@ -351,6 +337,7 @@
 
     <!-- Errors -->
     <string name="error_title">錯誤</string>
+    <string name="error_stop_vpn_timeout">VPN 服務未能及時停止</string>
     <string name="error_missing_vpn_permission">缺少 VPN 權限</string>
     <string name="error_empty_configuration">設定為空</string>
     <string name="error_empty_file">空檔案</string>
@@ -567,7 +554,7 @@
     <string name="report_with_log">附帶日誌</string>
     <string name="report_share_privacy_warning">日誌和設定檔案可能包含隱私內容，不應公開發佈。</string>
     <string name="report_share_privacy_warning_config">設定檔案可能包含隱私內容，不應公開發佈。</string>
-    <string name="report_with_age_encryption">使用 age 加密給 Project S</string>
+    <string name="report_with_age_encryption">使用 age 加密給 reF1nd</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age) 是一個現代且安全的非對稱加密工具。啟用後，zip 檔案將透過本專案的公鑰加密，以便在 GitHub issues 等公開場合發佈。</string>
     <string name="report_metadata">後設資料</string>
     <string name="report_configuration">設定</string>

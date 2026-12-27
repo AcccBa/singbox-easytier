@@ -18,7 +18,6 @@ import io.nekohasekai.sfa.ktx.long
 import io.nekohasekai.sfa.ktx.map
 import io.nekohasekai.sfa.ktx.string
 import io.nekohasekai.sfa.ktx.stringSet
-import io.nekohasekai.sfa.update.FDroidMirror
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.launch
@@ -42,7 +41,6 @@ object Settings {
     var serviceMode by dataStore.string(SettingsKey.SERVICE_MODE) { ServiceMode.NORMAL }
     var startedByUser by dataStore.boolean(SettingsKey.STARTED_BY_USER)
 
-    var updateSource by dataStore.string(SettingsKey.UPDATE_SOURCE) { "github" }
     var checkUpdateEnabled by dataStore.boolean(SettingsKey.CHECK_UPDATE_ENABLED) { false }
     var updateCheckPrompted by dataStore.boolean(SettingsKey.UPDATE_CHECK_PROMPTED) { false }
     var updateTrack by dataStore.string(SettingsKey.UPDATE_TRACK) {
@@ -65,20 +63,10 @@ object Settings {
             "SHIZUKU"
         }
     }
-    var fdroidCustomMirrors by dataStore.stringSet(SettingsKey.FDROID_CUSTOM_MIRRORS) { emptySet() }
-    var fdroidMirror: FDroidMirror
-        get() {
-            val url = dataStore.getString(SettingsKey.FDROID_MIRROR_URL) ?: return FDroidMirror.default
-            FDroidMirror.builtin.firstOrNull { it.url == url }?.let { return it }
-            fdroidCustomMirrors.asSequence().map(FDroidMirror::fromCustom).firstOrNull { it.url == url }?.let { return it }
-            dataStore.remove(SettingsKey.FDROID_MIRROR_URL)
-            return FDroidMirror.default
-        }
-        set(value) = dataStore.putString(SettingsKey.FDROID_MIRROR_URL, value.url)
-
     var autoUpdateEnabled by dataStore.boolean(SettingsKey.AUTO_UPDATE_ENABLED) { false }
     var dynamicNotification by dataStore.boolean(SettingsKey.DYNAMIC_NOTIFICATION) { true }
     var disableDeprecatedWarnings by dataStore.boolean(SettingsKey.DISABLE_DEPRECATED_WARNINGS) { false }
+    var hideFromRecentTasks by dataStore.boolean(SettingsKey.HIDE_FROM_RECENT_TASKS) { false }
 
     const val PER_APP_PROXY_DISABLED = 0
     const val PER_APP_PROXY_EXCLUDE = 1
@@ -143,7 +131,9 @@ object Settings {
 
     var cachedUpdateInfo by dataStore.string(SettingsKey.CACHED_UPDATE_INFO) { "" }
     var cachedApkPath by dataStore.string(SettingsKey.CACHED_APK_PATH) { "" }
+    var cachedApkDownloadUrl by dataStore.string(SettingsKey.CACHED_APK_DOWNLOAD_URL) { "" }
     var lastShownUpdateVersion by dataStore.int(SettingsKey.LAST_SHOWN_UPDATE_VERSION) { 0 }
+    var lastShownUpdateVersionName by dataStore.string(SettingsKey.LAST_SHOWN_UPDATE_VERSION_NAME) { "" }
 
     fun serviceClass(): Class<*> = when (serviceMode) {
         ServiceMode.VPN -> VPNService::class.java

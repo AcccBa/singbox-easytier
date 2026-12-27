@@ -28,8 +28,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONException
 import java.io.File
@@ -123,6 +125,7 @@ class DashboardViewModel :
     CommandClient.Handler {
     private val _serviceStatus = MutableStateFlow(Status.Stopped)
     val serviceStatus: StateFlow<Status> = _serviceStatus.asStateFlow()
+    private var pendingToggle = false
 
     internal val commandClient =
         CommandClient(
@@ -239,9 +242,17 @@ class DashboardViewModel :
 
     fun toggleService() {
         when (currentState.serviceStatus) {
-            Status.Starting, Status.Started -> stopService()
-            Status.Stopped -> sendGlobalEvent(UiEvent.RequestStartService)
-            else -> { /* Ignore while transitioning */ }
+            Status.Started, Status.Starting -> {
+                pendingToggle = false
+                stopService()
+            }
+            Status.Stopped -> {
+                pendingToggle = false
+                sendGlobalEvent(UiEvent.RequestStartService)
+            }
+            Status.Stopping -> {
+                pendingToggle = !pendingToggle
+            }
         }
     }
 
@@ -297,13 +308,18 @@ class DashboardViewModel :
             return
         }
         BoxService.stop()
-        for (i in 0 until 30) {
-            if (_serviceStatus.value == Status.Stopped) {
-                break
-            }
-            delay(100L)
+        withTimeoutOrNull(3000L) {
+            _serviceStatus.first { it != Status.Started }
         }
-        sendGlobalEvent(UiEvent.RequestStartService)
+        withContext(Dispatchers.Main) {
+            // The service ignores start requests until it has fully stopped,
+            // so defer the restart to the Stopped status update.
+            if (_serviceStatus.value == Status.Stopped) {
+                sendGlobalEvent(UiEvent.RequestStartService)
+            } else {
+                pendingToggle = true
+            }
+        }
     }
 
     fun editProfile(profile: Profile) {
@@ -453,6 +469,19 @@ class DashboardViewModel :
                 )
             }
             handleServiceStatusChange(status)
+            if (pendingToggle) {
+                when (status) {
+                    Status.Started -> {
+                        pendingToggle = false
+                        stopService()
+                    }
+                    Status.Stopped -> {
+                        pendingToggle = false
+                        sendGlobalEvent(UiEvent.RequestStartService)
+                    }
+                    else -> {}
+                }
+            }
         }
     }
 

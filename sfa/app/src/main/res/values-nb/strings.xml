@@ -276,9 +276,6 @@
     <string name="check_update_automatic">Automatisk oppdateringssjekk</string>
     <string name="check_update_prompt_play">Vil du slå på automatisk sjekk etter oppdateringer fra **Play Store**?</string>
     <string name="check_update_prompt_github">Vil du slå på automatisk sjekk etter oppdateringer fra **GitHub**?</string>
-    <string name="update_source">Oppdateringskilde</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">GitHub-token</string>
     <string name="github_token_description">Få høyere grenser for GitHub API-forespørsler</string>
     <string name="update_track">Oppdateringskanal</string>
@@ -292,18 +289,6 @@
     <string name="new_version_available">Ny versjon tilgjengelig: %s</string>
     <string name="auto_update">Automatisk oppdatering</string>
     <string name="auto_update_description">Last ned og installer oppdateringer automatisk i bakgrunnen</string>
-    <string name="fdroid_mirror">F-Droid-speil</string>
-    <string name="fdroid_mirror_test_all">Velg automatisk etter forsinkelse</string>
-    <string name="fdroid_mirror_testing">Tester…</string>
-    <string name="fdroid_mirror_latency">%d ms</string>
-    <string name="fdroid_mirror_failed">Mislyktes</string>
-    <string name="fdroid_mirror_add">Legg til speil</string>
-    <string name="fdroid_mirror_name_hint">Navn</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">Egendefinert</string>
-    <string name="fdroid_mirror_invalid_url">Ugyldig URL</string>
-    <string name="fdroid_mirror_add_action">Legg til</string>
-    <string name="fdroid_mirror_delete">Slett</string>
 
     <!-- Silent Install -->
     <string name="silent_install">Stille installasjon</string>
@@ -592,7 +577,7 @@
     <string name="report_with_log">Med logg</string>
     <string name="report_share_privacy_warning">Logger og konfigurasjonsfiler kan inneholde privat innhold og bør ikke offentliggjøres.</string>
     <string name="report_share_privacy_warning_config">Konfigurasjonsfiler kan inneholde privat innhold og bør ikke offentliggjøres.</string>
-    <string name="report_with_age_encryption">Krypter med age for Project S</string>
+    <string name="report_with_age_encryption">Krypter med age for reF1nd</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age) er et moderne og sikkert verktøy for asymmetrisk kryptering. Når dette er på, krypteres ZIP-filen med prosjektets offentlige nøkkel, slik at den kan publiseres offentlig, for eksempel i GitHub-saker.</string>
     <string name="report_metadata">Metadata</string>
     <string name="report_configuration">Konfigurasjon</string>

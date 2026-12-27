@@ -276,9 +276,6 @@
     <string name="check_update_automatic">Automatisch nach Updates suchen</string>
     <string name="check_update_prompt_play">Möchtest du die automatische Suche nach Updates im **Play Store** aktivieren?</string>
     <string name="check_update_prompt_github">Möchtest du die automatische Suche nach Updates auf **GitHub** aktivieren?</string>
-    <string name="update_source">Update-Quelle</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">GitHub-Token</string>
     <string name="github_token_description">Höhere Ratenlimits für die GitHub-API erhalten</string>
     <string name="update_track">Update-Kanal</string>
@@ -292,18 +289,6 @@
     <string name="new_version_available">Neue Version verfügbar: %s</string>
     <string name="auto_update">Automatisch aktualisieren</string>
     <string name="auto_update_description">Updates im Hintergrund automatisch laden und installieren</string>
-    <string name="fdroid_mirror">F-Droid-Spiegelserver</string>
-    <string name="fdroid_mirror_test_all">Automatisch nach Latenz wählen</string>
-    <string name="fdroid_mirror_testing">Testen …</string>
-    <string name="fdroid_mirror_latency">%d ms</string>
-    <string name="fdroid_mirror_failed">Fehlgeschlagen</string>
-    <string name="fdroid_mirror_add">Spiegelserver hinzufügen</string>
-    <string name="fdroid_mirror_name_hint">Name</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">Eigene</string>
-    <string name="fdroid_mirror_invalid_url">Ungültige URL</string>
-    <string name="fdroid_mirror_add_action">Hinzufügen</string>
-    <string name="fdroid_mirror_delete">Löschen</string>
 
     <!-- Silent Install -->
     <string name="silent_install">Stille Installation</string>
@@ -592,7 +577,7 @@
     <string name="report_with_log">Mit Protokoll</string>
     <string name="report_share_privacy_warning">Protokolle und Konfigurationsdateien können private Inhalte enthalten und sollten nicht veröffentlicht werden.</string>
     <string name="report_share_privacy_warning_config">Konfigurationsdateien können private Inhalte enthalten und sollten nicht veröffentlicht werden.</string>
-    <string name="report_with_age_encryption">Mit age für Project S verschlüsseln</string>
+    <string name="report_with_age_encryption">Mit age für reF1nd verschlüsseln</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age) ist ein modernes und sicheres asymmetrisches Verschlüsselungswerkzeug. Wenn aktiviert, wird die ZIP-Datei mit dem öffentlichen Schlüssel dieses Projekts verschlüsselt, sodass sie öffentlich gepostet werden kann, z. B. in GitHub-Issues.</string>
     <string name="report_metadata">Metadaten</string>
     <string name="report_configuration">Konfiguration</string>

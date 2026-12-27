@@ -208,6 +208,7 @@
     <string name="disable_deprecated_warnings">Disable Deprecated Warnings</string>
     <string name="cache_size">Cache Size</string>
     <string name="clear_cache">Clear Cache</string>
+    <string name="hide_from_recent_tasks">Hide background task card</string>
     <string name="notification_settings">Notification</string>
     <string name="enable_notification">Enable Notification</string>
     <string name="dynamic_notification">Display realtime speed in notification</string>
@@ -278,9 +279,6 @@
     <string name="check_update_automatic">Automatic Update Check</string>
     <string name="check_update_prompt_play">Would you like to enable automatic update checking from **Play Store**?</string>
     <string name="check_update_prompt_github">Would you like to enable automatic update checking from **GitHub**?</string>
-    <string name="update_source">Update Source</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">GitHub Token</string>
     <string name="github_token_description">Get higher GitHub API rate limits</string>
     <string name="update_track">Update Track</string>
@@ -294,18 +292,6 @@
     <string name="new_version_available">New version available: %s</string>
     <string name="auto_update">Auto Update</string>
     <string name="auto_update_description">Automatically download and install updates in background</string>
-    <string name="fdroid_mirror">F-Droid Mirror</string>
-    <string name="fdroid_mirror_test_all">Auto Select by Latency</string>
-    <string name="fdroid_mirror_testing">Testing…</string>
-    <string name="fdroid_mirror_latency">%d ms</string>
-    <string name="fdroid_mirror_failed">Failed</string>
-    <string name="fdroid_mirror_add">Add Mirror</string>
-    <string name="fdroid_mirror_name_hint">Name</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">Custom</string>
-    <string name="fdroid_mirror_invalid_url">Invalid URL</string>
-    <string name="fdroid_mirror_add_action">Add</string>
-    <string name="fdroid_mirror_delete">Delete</string>
 
     <!-- Silent Install -->
     <string name="silent_install">Silent Install</string>
@@ -356,6 +342,7 @@
 
     <!-- Errors -->
     <string name="error_title">Error</string>
+    <string name="error_stop_vpn_timeout">VPN service did not stop in time</string>
     <string name="error_missing_vpn_permission">Missing VPN permission</string>
     <string name="error_empty_configuration">Empty configuration</string>
     <string name="error_empty_file">Empty file</string>
@@ -602,7 +589,7 @@
     <string name="report_with_log">With Log</string>
     <string name="report_share_privacy_warning">Logs and configuration files may contain private content and should not be made public.</string>
     <string name="report_share_privacy_warning_config">Configuration files may contain private content and should not be made public.</string>
-    <string name="report_with_age_encryption">Encrypt with age for Project S</string>
+    <string name="report_with_age_encryption">Encrypt with age for reF1nd</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age) is a modern and secure asymmetric encryption tool. When enabled, the zip file is encrypted with this project\'s public key so it can be posted publicly, e.g. in GitHub issues.</string>
     <string name="report_metadata">Metadata</string>
     <string name="report_configuration">Configuration</string>

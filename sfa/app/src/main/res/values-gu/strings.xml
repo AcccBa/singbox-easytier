@@ -276,9 +276,6 @@
     <string name="check_update_automatic">ઑટોમૅટિક અપડેટ તપાસ</string>
     <string name="check_update_prompt_play">શું તમે **Play Store**માંથી ઑટોમૅટિક અપડેટ તપાસ ચાલુ કરવા માગો છો?</string>
     <string name="check_update_prompt_github">શું તમે **GitHub**માંથી ઑટોમૅટિક અપડેટ તપાસ ચાલુ કરવા માગો છો?</string>
-    <string name="update_source">અપડેટનો સ્રોત</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">GitHub ટોકન</string>
     <string name="github_token_description">GitHub APIની વધુ રેટ લિમિટ મેળવો</string>
     <string name="update_track">અપડેટ ટ્રૅક</string>
@@ -292,18 +289,6 @@
     <string name="new_version_available">નવું વર્ઝન ઉપલબ્ધ છે: %s</string>
     <string name="auto_update">ઑટો અપડેટ</string>
     <string name="auto_update_description">બૅકગ્રાઉન્ડમાં અપડેટ ઑટોમૅટિક રીતે ડાઉનલોડ અને ઇન્સ્ટૉલ કરો</string>
-    <string name="fdroid_mirror">F-Droid મિરર</string>
-    <string name="fdroid_mirror_test_all">લેટન્સી મુજબ ઑટોમૅટિક પસંદ કરો</string>
-    <string name="fdroid_mirror_testing">ટેસ્ટ થઈ રહ્યું છે…</string>
-    <string name="fdroid_mirror_latency">%d ms</string>
-    <string name="fdroid_mirror_failed">નિષ્ફળ</string>
-    <string name="fdroid_mirror_add">મિરર ઉમેરો</string>
-    <string name="fdroid_mirror_name_hint">નામ</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">કસ્ટમ</string>
-    <string name="fdroid_mirror_invalid_url">અમાન્ય URL</string>
-    <string name="fdroid_mirror_add_action">ઉમેરો</string>
-    <string name="fdroid_mirror_delete">ડિલીટ કરો</string>
 
     <!-- Silent Install -->
     <string name="silent_install">સાઇલન્ટ ઇન્સ્ટૉલ</string>
@@ -592,7 +577,7 @@
     <string name="report_with_log">લૉગ સાથે</string>
     <string name="report_share_privacy_warning">લૉગ અને કન્ફિગરેશન ફાઇલોમાં ખાનગી માહિતી હોઈ શકે છે અને તેને સાર્વજનિક કરવી જોઈએ નહીં.</string>
     <string name="report_share_privacy_warning_config">કન્ફિગરેશન ફાઇલોમાં ખાનગી માહિતી હોઈ શકે છે અને તેને સાર્વજનિક કરવી જોઈએ નહીં.</string>
-    <string name="report_with_age_encryption">Project S માટે age વડે એન્ક્રિપ્ટ કરો</string>
+    <string name="report_with_age_encryption">reF1nd માટે age વડે એન્ક્રિપ્ટ કરો</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age) એક આધુનિક અને સુરક્ષિત અસિમેટ્રિક એન્ક્રિપ્શન ટૂલ છે. ચાલુ હોય ત્યારે, zip ફાઇલને આ પ્રોજેક્ટની પબ્લિક કી વડે એન્ક્રિપ્ટ કરવામાં આવે છે, જેથી તેને સાર્વજનિક રીતે પોસ્ટ કરી શકાય, જેમ કે GitHub issuesમાં.</string>
     <string name="report_metadata">મેટાડેટા</string>
     <string name="report_configuration">કન્ફિગરેશન</string>

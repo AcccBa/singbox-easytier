@@ -136,11 +136,18 @@ interface PlatformInterfaceWrapper : PlatformInterface {
     override fun getInterfaces(): List<LibboxNetworkInterface> {
         val networks = Application.connectivity.allNetworks
         val networkInterfaces = NetworkInterface.getNetworkInterfaces().toList()
+        val defaultNetworkSnapshot = DefaultNetworkMonitor.currentState()
         val interfaces = mutableListOf<LibboxNetworkInterface>()
         for (network in networks) {
-            val linkProperties = Application.connectivity.getLinkProperties(network) ?: continue
+            val isDefaultNetwork = network == defaultNetworkSnapshot.network
+            val linkProperties =
+                (if (isDefaultNetwork) defaultNetworkSnapshot.linkProperties else null)
+                    ?: Application.connectivity.getLinkProperties(network)
+                    ?: continue
             val networkCapabilities =
-                Application.connectivity.getNetworkCapabilities(network) ?: continue
+                (if (isDefaultNetwork) defaultNetworkSnapshot.networkCapabilities else null)
+                    ?: Application.connectivity.getNetworkCapabilities(network)
+                    ?: continue
             val name = linkProperties.interfaceName ?: continue
             val networkInterface =
                 networkInterfaces.find { it.name == name } ?: continue
@@ -378,6 +385,10 @@ interface PlatformInterfaceWrapper : PlatformInterface {
 
     override fun usePlatformAutoRedirect(): Boolean = runBlocking(Dispatchers.IO) {
         RootClient.checkRootAvailable()
+    }
+
+    override fun createAutoRedirectListener(inet6: Boolean): Int = runBlocking(Dispatchers.IO) {
+        RootClient.createAutoRedirectListener(inet6).use { it.detachFd() }
     }
 
     override fun createAutoRedirect(options: ByteArray, handler: AutoRedirectHandlerRef?): AutoRedirectSession {

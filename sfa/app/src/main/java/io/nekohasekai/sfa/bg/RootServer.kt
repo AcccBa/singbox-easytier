@@ -3,6 +3,7 @@ package io.nekohasekai.sfa.bg
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.Parcel
@@ -18,6 +19,7 @@ import io.nekohasekai.libbox.BridgeSessionRef
 import io.nekohasekai.libbox.NeighborSubscription
 import io.nekohasekai.libbox.NeighborUpdateListener
 import io.nekohasekai.libbox.ShellSessionRef
+import io.nekohasekai.libbox.newAutoRedirectListener
 import io.nekohasekai.libbox.newAutoRedirectService
 import io.nekohasekai.libbox.newBridgeService
 import io.nekohasekai.libbox.openNativePipeSession
@@ -29,6 +31,7 @@ import java.io.File
 import java.io.IOException
 import java.lang.reflect.Proxy
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class RootServer : RootService() {
@@ -43,6 +46,7 @@ class RootServer : RootService() {
 
     private var tetheringCallback: Any? = null
     private var tetheringManager: Any? = null
+    private var tetheringExecutor: ExecutorService? = null
 
     private val bridgeSessions = mutableSetOf<BridgeSessionBinder>()
     private val autoRedirectSessions = mutableSetOf<AutoRedirectSessionBinder>()
@@ -232,6 +236,19 @@ class RootServer : RootService() {
                 bridgeSessions.add(binder)
             }
             return binder
+        }
+
+        override fun createAutoRedirectListener(inet6: Boolean): ParcelFileDescriptor = synchronized(autoRedirectLifecycle) {
+            check(!destroyed) { "root service destroyed" }
+            // A returned PFD is closed by Binder after parceling. The app owns
+            // the received copy; root retains no listener/session on failure.
+            // Use the actual Binder caller's full label, including its user/app
+            // categories. Socket ownership remains root for Android's
+            // cross-user loopback check, but SELinux must let the app use it.
+            val socketContext = File("/proc/${Binder.getCallingPid()}/attr/current")
+                .readText().trim { it <= ' ' }
+            check(socketContext.isNotEmpty()) { "empty caller SELinux context" }
+            ParcelFileDescriptor.adoptFd(newAutoRedirectListener(inet6, socketContext))
         }
 
         // Binder only marshals a handful of exception types; a Go error or a
@@ -532,7 +549,9 @@ class RootServer : RootService() {
                 }
             }
             tetheringCallback = proxy
-            registerMethod.invoke(manager, Executors.newSingleThreadExecutor(), proxy)
+            val executor = Executors.newSingleThreadExecutor()
+            tetheringExecutor = executor
+            registerMethod.invoke(manager, executor, proxy)
             Log.d("RootServer", "TetheringManager monitor started")
         } catch (e: Exception) {
             Log.e("RootServer", "startTetheringMonitor failed", e)
@@ -540,19 +559,23 @@ class RootServer : RootService() {
     }
 
     private fun stopTetheringMonitor() {
-        val manager = tetheringManager ?: return
-        val callback = tetheringCallback ?: return
-        try {
-            val callbackClass =
-                Class.forName("android.net.TetheringManager\$TetheringEventCallback")
-            val unregisterMethod = manager.javaClass.getMethod(
-                "unregisterTetheringEventCallback",
-                callbackClass,
-            )
-            unregisterMethod.invoke(manager, callback)
-        } catch (e: Exception) {
-            Log.e("RootServer", "stopTetheringMonitor failed", e)
+        val manager = tetheringManager
+        val callback = tetheringCallback
+        if (manager != null && callback != null) {
+            try {
+                val callbackClass =
+                    Class.forName("android.net.TetheringManager\$TetheringEventCallback")
+                val unregisterMethod = manager.javaClass.getMethod(
+                    "unregisterTetheringEventCallback",
+                    callbackClass,
+                )
+                unregisterMethod.invoke(manager, callback)
+            } catch (e: Exception) {
+                Log.e("RootServer", "stopTetheringMonitor failed", e)
+            }
         }
+        tetheringExecutor?.shutdownNow()
+        tetheringExecutor = null
         tetheringCallback = null
         tetheringManager = null
         hostnameByMAC.clear()

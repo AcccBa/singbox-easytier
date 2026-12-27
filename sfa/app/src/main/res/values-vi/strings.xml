@@ -276,9 +276,6 @@
     <string name="check_update_automatic">Tự động kiểm tra cập nhật</string>
     <string name="check_update_prompt_play">Bạn có muốn bật tính năng tự động kiểm tra cập nhật từ **Play Store** không?</string>
     <string name="check_update_prompt_github">Bạn có muốn bật tính năng tự động kiểm tra cập nhật từ **GitHub** không?</string>
-    <string name="update_source">Nguồn cập nhật</string>
-    <string name="update_source_github">GitHub</string>
-    <string name="update_source_fdroid">F-Droid</string>
     <string name="github_token">Token GitHub</string>
     <string name="github_token_description">Nhận giới hạn tốc độ GitHub API cao hơn</string>
     <string name="update_track">Kênh cập nhật</string>
@@ -292,18 +289,6 @@
     <string name="new_version_available">Đã có phiên bản mới: %s</string>
     <string name="auto_update">Tự động cập nhật</string>
     <string name="auto_update_description">Tự động tải xuống và cài đặt bản cập nhật trong nền</string>
-    <string name="fdroid_mirror">Máy chủ gương F-Droid</string>
-    <string name="fdroid_mirror_test_all">Tự động chọn theo độ trễ</string>
-    <string name="fdroid_mirror_testing">Đang kiểm tra…</string>
-    <string name="fdroid_mirror_latency">%d ms</string>
-    <string name="fdroid_mirror_failed">Thất bại</string>
-    <string name="fdroid_mirror_add">Thêm máy chủ gương</string>
-    <string name="fdroid_mirror_name_hint">Tên</string>
-    <string name="fdroid_mirror_url_hint">URL</string>
-    <string name="fdroid_mirror_custom">Tùy chỉnh</string>
-    <string name="fdroid_mirror_invalid_url">URL không hợp lệ</string>
-    <string name="fdroid_mirror_add_action">Thêm</string>
-    <string name="fdroid_mirror_delete">Xóa</string>
 
     <!-- Silent Install -->
     <string name="silent_install">Cài đặt im lặng</string>
@@ -587,7 +572,7 @@
     <string name="report_with_log">Kèm nhật ký</string>
     <string name="report_share_privacy_warning">Nhật ký và tệp cấu hình có thể chứa nội dung riêng tư và không nên công khai.</string>
     <string name="report_share_privacy_warning_config">Tệp cấu hình có thể chứa nội dung riêng tư và không nên công khai.</string>
-    <string name="report_with_age_encryption">Mã hóa bằng age cho Project S</string>
+    <string name="report_with_age_encryption">Mã hóa bằng age cho reF1nd</string>
     <string name="report_age_encryption_description">[age](https://github.com/filosottile/age) là công cụ mã hóa bất đối xứng hiện đại và an toàn. Khi bật, tệp zip sẽ được mã hóa bằng khóa công khai của dự án này để có thể đăng công khai, ví dụ trong GitHub Issues.</string>
     <string name="report_metadata">Siêu dữ liệu</string>
     <string name="report_configuration">Cấu hình</string>

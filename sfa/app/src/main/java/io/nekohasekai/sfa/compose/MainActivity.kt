@@ -2,7 +2,9 @@ package io.nekohasekai.sfa.compose
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.content.ContentResolver
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
@@ -156,6 +158,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val STATE_SHOW_LOCAL_NETWORK_PERMISSION_DIALOG = "show_local_network_permission_dialog"
+
 class MainActivity :
     AppCompatActivity(),
     ServiceConnection.Callback {
@@ -175,6 +179,7 @@ class MainActivity :
     private var newProfileArgs by mutableStateOf(NewProfileArgs())
     private var parseImportLocalProfileJob: Job? = null
     private var pendingIntentErrorMessage by mutableStateOf<String?>(null)
+    private var onSubScreen = false
 
     private val notificationPermissionLauncher =
         registerForActivityResult(
@@ -221,11 +226,12 @@ class MainActivity :
         AppLanguage.applyCoreLocale(this)
         enableEdgeToEdge()
 
-        if (savedInstanceState == null &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN &&
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN &&
             !hasPermission(Manifest.permission.ACCESS_LOCAL_NETWORK)
         ) {
-            if (ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_LOCAL_NETWORK)) {
+            if (savedInstanceState != null) {
+                showLocalNetworkPermissionDialog = savedInstanceState.getBoolean(STATE_SHOW_LOCAL_NETWORK_PERMISSION_DIALOG)
+            } else if (ActivityCompat.shouldShowRequestPermissionRationale(this, Manifest.permission.ACCESS_LOCAL_NETWORK)) {
                 showLocalNetworkPermissionDialog = true
             } else {
                 localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
@@ -244,7 +250,7 @@ class MainActivity :
                         val updateInfo = Vendor.checkUpdateAsync()
                         UpdateState.setUpdate(updateInfo)
                     } catch (_: Exception) {
-                        UpdateState.setUpdate(null)
+                        // Preserve cached update info when the startup check fails (e.g. offline).
                     }
                 }
             }
@@ -259,9 +265,44 @@ class MainActivity :
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_SHOW_LOCAL_NETWORK_PERMISSION_DIALOG, showLocalNetworkPermissionDialog)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch {
+            Settings.dataStore.initialize()
+            syncHideFromRecentTasks()
+        }
+    }
+
+    fun syncHideFromRecentTasks() {
+        applyHideFromRecentTasks(Settings.hideFromRecentTasks && !onSubScreen)
+    }
+
+    private fun applyHideFromRecentTasks(hide: Boolean) {
+        runCatching {
+            val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val currentTask = activityManager.appTasks.firstOrNull {
+                val taskInfo = it.taskInfo ?: return@firstOrNull false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    taskInfo.taskId == taskId
+                } else {
+                    @Suppress("DEPRECATION")
+                    taskInfo.id == taskId
+                }
+            }
+            currentTask?.setExcludeFromRecents(hide)
+        }.onFailure {
+            Log.w("MainActivity", "Failed to update recent tasks visibility", it)
+        }
     }
 
     private fun handleIntent(intent: Intent?) {
@@ -653,7 +694,7 @@ class MainActivity :
                                 val result = Vendor.checkUpdateAsync()
                                 UpdateState.setUpdate(result)
                             } catch (_: Exception) {
-                                UpdateState.setUpdate(null)
+                                // Preserve cached update info when the check fails.
                             }
                         }
                     }) {
@@ -674,8 +715,14 @@ class MainActivity :
         // Handle update available dialog
         val updateInfo by UpdateState.updateInfo
         val shouldShowUpdateDialog = updateInfo != null &&
-            updateInfo!!.versionCode > Settings.lastShownUpdateVersion
-        var showUpdateDialog by remember { mutableStateOf(true) }
+            UpdateState.shouldShowUpdateDialog(
+                info = updateInfo!!,
+                lastShownVersionCode = Settings.lastShownUpdateVersion,
+                lastShownVersionName = Settings.lastShownUpdateVersionName,
+            )
+        var showUpdateDialog by remember(updateInfo?.versionCode, updateInfo?.versionName) {
+            mutableStateOf(true)
+        }
 
         // Download dialog state
         var showDownloadDialog by remember { mutableStateOf(false) }
@@ -687,6 +734,7 @@ class MainActivity :
                 updateInfo = updateInfo!!,
                 onDismiss = {
                     Settings.lastShownUpdateVersion = updateInfo!!.versionCode
+                    Settings.lastShownUpdateVersionName = updateInfo!!.versionName
                     showUpdateDialog = false
                 },
                 onUpdate = {
@@ -818,6 +866,7 @@ class MainActivity :
         val isConnectionsRoute = currentRootRoute == Screen.Connections.route
         val isGroupsRoute = currentRootRoute == Screen.Groups.route
         val isLogRoute = currentRootRoute == Screen.Log.route
+        val isUSBIPRoute = currentRoute == Screen.Tools.route || currentRoute?.startsWith("tools/usbip") == true
 
         val isSubScreen = isSettingsSubScreen || isToolsSubScreen || isConnectionsDetail || isProfileRoute
         // Get LogViewModel instance if we're on the Log screen
@@ -859,7 +908,10 @@ class MainActivity :
         val taildropSendSessions by TaildropSendManager.sessions.collectAsState()
         val taildropFailedCount = taildropSendSessions.count { it.errorMessage != null }
 
-        val usbIPStatusViewModel: USBIPStatusViewModel? = if (isToolsRoute) viewModel() else null
+        val usbIPStatusViewModel: USBIPStatusViewModel = viewModel()
+        LaunchedEffect(usbIPStatusViewModel, isUSBIPRoute, currentServiceStatus) {
+            usbIPStatusViewModel.updateRouteState(isUSBIPRoute, currentServiceStatus)
+        }
         val vpnStatusViewModel: VPNStatusViewModel? = if (isToolsRoute) viewModel() else null
 
         if (isRemote || currentServiceStatus == Status.Started) {
@@ -867,11 +919,9 @@ class MainActivity :
                 tailscaleStatusViewModel.subscribe()
                 onDispose { tailscaleStatusViewModel.cancel() }
             }
-            DisposableEffect(remoteServer?.id, usbIPStatusViewModel, vpnStatusViewModel) {
-                usbIPStatusViewModel?.subscribe()
+            DisposableEffect(remoteServer?.id, vpnStatusViewModel) {
                 vpnStatusViewModel?.subscribe()
                 onDispose {
-                    usbIPStatusViewModel?.cancel()
                     vpnStatusViewModel?.cancel()
                 }
             }
@@ -907,13 +957,23 @@ class MainActivity :
                 }
             }
 
+        val navigationReady = navBackStackEntry != null
         val pendingRoute = pendingNavigationRoute.value
-        if (pendingRoute != null && navBackStackEntry != null) {
+        if (pendingRoute != null && navigationReady) {
             LaunchedEffect(pendingRoute) {
                 navController.navigate(pendingRoute) {
                     launchSingleTop = true
                 }
                 pendingNavigationRoute.value = null
+            }
+        }
+
+        // An excluded task can be trimmed after switching apps, which destroys the activity,
+        // so only exclude it on top-level pages.
+        LaunchedEffect(navigationReady, isSubScreen) {
+            if (navigationReady) {
+                onSubScreen = isSubScreen
+                syncHideFromRecentTasks()
             }
         }
 
@@ -1388,11 +1448,8 @@ class MainActivity :
             val connectionsViewModel: ConnectionsViewModel = viewModel()
             var selectedConnectionId by remember { mutableStateOf<String?>(null) }
 
-            LaunchedEffect(Unit) {
+            DisposableEffect(connectionsViewModel) {
                 connectionsViewModel.setVisible(true)
-            }
-
-            DisposableEffect(Unit) {
                 onDispose {
                     connectionsViewModel.setVisible(false)
                 }
