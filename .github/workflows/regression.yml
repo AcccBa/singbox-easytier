@@ -58,7 +58,7 @@ jobs:
       - name: 真机配置校验（防字段级漂移，这次 beta.6 同步就是靠它兑底）
         run: |
           set -euo pipefail
-          CFG=configs/phone_singbox.check.json
+          CFG=../configs/phone_singbox.check.json   # job 有 working-directory: sing-box，须回一层
           # 守泄漏：这份副本只允许放占位 secret，谁把真 network_secret 提上来直接红
           if ! grep -q '"network_secret": "Ckacfe1ed17893a767ef14c2"' "$CFG"; then
             echo "FATAL: $CFG 的 network_secret 不是约定占位值，禁止提交真凭据"; exit 1
