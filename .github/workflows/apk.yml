@@ -82,6 +82,12 @@ jobs:
           for f in libbox.aar libbox-legacy.aar; do
             test -s "sing-box/build/ffi/$f" || { echo "FATAL: 产物缺失或为空: $f"; exit 1; }
           done
+          # 关键断言：libbox 的 tag 来自 ffi.json 的 build.tags，不是 DEFAULT_BUILD_TAGS_*，
+          # Makefile 的 BUILD_LIBBOX 也不传 $(TAGS)。漏了就会把 easytier_stub.go 编进 .so，
+          # 产物照样构建/签名/安装成功，直到手机创建服务才报「EasyTier is not included」。
+          for f in libbox.aar libbox-legacy.aar; do
+            python3 scripts/assert-aar-easytier.py "sing-box/build/ffi/$f"
+          done
           mkdir -p sfa/app/libs
           cp sing-box/build/ffi/libbox.aar sing-box/build/ffi/libbox-legacy.aar sfa/app/libs/
           sha256sum sfa/app/libs/*.aar
