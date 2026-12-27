@@ -1,0 +1,842 @@
+{
+  "providers": [
+    {
+      "tag": "🛫 机场订阅",
+      "type": "remote",
+      "url": "https://checkhere.top/link/7UQ5fxcJR0PEsIqR?clash=1",
+      "path": "./providers/airport.yaml",
+      "user_agent": "clash.meta",
+      "include": "(?i)(🇭🇰|港|hk|hongkong|hong kong|🇹🇼|台|tw|taiwan|tai wan|🇯🇵|日|jp|japan|🇸🇬|新|sg|singapore|🇺🇸|美|us|unitedstates|united states)",
+      "health_check": {
+        "enabled": true,
+        "url": "https://www.gstatic.com/generate_204"
+      }
+    },
+    {
+      "tag": "🆓 免费订阅",
+      "type": "remote",
+      "url": "https://cn.955667.xyz/cfnew/sub",
+      "path": "./providers/free.json",
+      "update_interval": "12h",
+      "health_check": {
+        "enabled": true,
+        "url": "https://www.gstatic.com/generate_204"
+      }
+    }
+  ],
+  "log": {
+    "level": "error",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "hosts",
+        "type": "hosts",
+        "predefined": {
+          "miwifi.com": [
+            "192.168.31.1",
+            "127.0.0.1"
+          ],
+          "dns.alidns.com": [
+            "223.5.5.5",
+            "223.6.6.6",
+            "2400:3200::1",
+            "2400:3200:baba::1"
+          ],
+          "doh.pub": [
+            "1.12.12.12",
+            "120.53.53.53"
+          ],
+          "dns.google": [
+            "8.8.8.8",
+            "8.8.4.4",
+            "2001:4860:4860::8888",
+            "2001:4860:4860::8844"
+          ],
+          "cloudflare-dns.com": [
+            "1.1.1.1",
+            "1.0.0.1",
+            "2606:4700:4700::1111",
+            "2606:4700:4700::1001"
+          ]
+        }
+      },
+      {
+        "tag": "dns_local",
+        "type": "local"
+      },
+      {
+        "tag": "dns_alidns",
+        "type": "quic",
+        "server": "dns.alidns.com",
+        "domain_resolver": "hosts"
+      },
+      {
+        "tag": "dns_dnspod",
+        "type": "https",
+        "server": "doh.pub",
+        "domain_resolver": "hosts"
+      },
+      {
+        "tag": "dns_google",
+        "type": "https",
+        "server": "dns.google",
+        "domain_resolver": "hosts",
+        "detour": "GLOBAL"
+      },
+      {
+        "tag": "dns_cloudflare",
+        "type": "https",
+        "server": "cloudflare-dns.com",
+        "domain_resolver": "hosts",
+        "detour": "GLOBAL"
+      },
+      {
+        "tag": "dns_direct",
+        "type": "group",
+        "servers": [
+          "dns_alidns",
+          "dns_dnspod"
+        ]
+      },
+      {
+        "tag": "dns_proxy",
+        "type": "group",
+        "servers": [
+          "dns_google",
+          "dns_cloudflare"
+        ]
+      },
+      {
+        "tag": "dns_fakeip",
+        "type": "fakeip",
+        "inet4_range": "198.18.0.0/15",
+        "inet6_range": "fc00::/16"
+      }
+    ],
+    "rules": [
+      {
+        "preferred_by": [
+          "hosts"
+        ],
+        "server": "hosts"
+      },
+      {
+        "clash_mode": [
+          "Direct"
+        ],
+        "server": "dns_direct"
+      },
+      {
+        "clash_mode": [
+          "Global"
+        ],
+        "server": "dns_proxy"
+      },
+      {
+        "rule_set": [
+          "private"
+        ],
+        "server": "dns_local"
+      },
+      {
+        "rule_set": [
+          "ads"
+        ],
+        "action": "predefined"
+      },
+      {
+        "rule_set": [
+          "trackerslist",
+          "microsoft-cn",
+          "apple-cn",
+          "google-cn",
+          "games-cn"
+        ],
+        "server": "dns_direct"
+      },
+      {
+        "rule_set": [
+          "games",
+          "ai",
+          "proxy"
+        ],
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "server": "dns_fakeip"
+      },
+      {
+        "rule_set": [
+          "cn"
+        ],
+        "server": "dns_direct"
+      },
+      {
+        "action": "evaluate",
+        "server": "dns_direct"
+      },
+      {
+        "match_response": true,
+        "rule_set": [
+          "cnip"
+        ],
+        "action": "respond"
+      },
+      {
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "server": "dns_fakeip"
+      }
+    ],
+    "final": "dns_direct",
+    "strategy": "prefer_ipv6",
+    "optimistic": true,
+    "reverse_mapping": true
+  },
+  "http_clients": [
+    {
+      "tag": "detour_proxy",
+      "detour": "GLOBAL"
+    }
+  ],
+  "inbounds": [
+    {
+      "tag": "tun-in",
+      "type": "tun",
+      "interface_name": "sing-box",
+      "address": [
+        "172.18.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "strict_route": true
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "节点选择",
+      "type": "selector",
+      "outbounds": [
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "免费节点",
+        "vless+reality",
+        "tuic5-cc",
+        "hy2"
+      ]
+    },
+    {
+      "tag": "网络测试",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择",
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "免费节点",
+        "vless+reality",
+        "tuic5-cc"
+      ]
+    },
+    {
+      "tag": "游戏平台",
+      "type": "selector",
+      "outbounds": [
+        "节点选择",
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "vless+reality",
+        "tuic5-cc"
+      ]
+    },
+    {
+      "tag": "AI 平台",
+      "type": "selector",
+      "outbounds": [
+        "节点选择",
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "vless+reality",
+        "tuic5-cc"
+      ]
+    },
+    {
+      "tag": "游戏服务",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择"
+      ]
+    },
+    {
+      "tag": "微软服务",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择"
+      ]
+    },
+    {
+      "tag": "谷歌服务",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择"
+      ]
+    },
+    {
+      "tag": "苹果服务",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择"
+      ]
+    },
+    {
+      "tag": "国内域名",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择"
+      ]
+    },
+    {
+      "tag": "国内 IP",
+      "type": "selector",
+      "outbounds": [
+        "全球直连",
+        "节点选择"
+      ]
+    },
+    {
+      "tag": "国外域名",
+      "type": "selector",
+      "outbounds": [
+        "节点选择",
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "免费节点",
+        "vless+reality",
+        "tuic5-cc"
+      ]
+    },
+    {
+      "tag": "电报消息",
+      "type": "selector",
+      "outbounds": [
+        "节点选择",
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "免费节点",
+        "vless+reality",
+        "tuic5-cc"
+      ]
+    },
+    {
+      "tag": "直连软件",
+      "type": "selector",
+      "outbounds": [
+        "全球直连"
+      ]
+    },
+    {
+      "tag": "私有网络",
+      "type": "selector",
+      "outbounds": [
+        "全球直连"
+      ]
+    },
+    {
+      "tag": "漏网之鱼",
+      "type": "selector",
+      "outbounds": [
+        "节点选择",
+        "香港节点",
+        "台湾节点",
+        "日本节点",
+        "新加坡节点",
+        "美国节点",
+        "免费节点",
+        "vless+reality",
+        "tuic5-cc",
+        "全球直连"
+      ]
+    },
+    {
+      "tag": "全球直连",
+      "type": "selector",
+      "outbounds": [
+        "DIRECT"
+      ]
+    },
+    {
+      "type": "easytier",
+      "tag": "easytier",
+      "network_name": "hmesh-a-by",
+      "network_secret": "Ckacfe1ed17893a767ef14c2",
+      "hostname": "android-phone",
+      "ipv4": "10.0.0.5/24",
+      "peers": [
+        "udp://8.130.215.176:11010"
+      ],
+      "encryption": true,
+      "route_wait_timeout": "15s"
+    },
+    {
+      "type": "selector",
+      "tag": "回家组网",
+      "outbounds": [
+        "easytier",
+        "DIRECT"
+      ]
+    },
+    {
+      "tag": "DIRECT",
+      "type": "direct",
+      "outbounds": []
+    },
+    {
+      "tag": "GLOBAL",
+      "type": "selector",
+      "outbounds": [
+        "节点选择",
+        "DIRECT"
+      ]
+    },
+    {
+      "tag": "vless+reality",
+      "type": "vless",
+      "server": "cc.955667.xyz",
+      "server_port": 21103,
+      "uuid": "7ebfaf08-2176-41dc-94af-413fdc19f83b",
+      "flow": "xtls-rprx-vision",
+      "network": "tcp",
+      "packet_encoding": "xudp",
+      "tls": {
+        "enabled": true,
+        "server_name": "images.apple.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "nM66oKAvgi9z7HwUHnFKxSzeP3_uXHEEFffaT6l_FSw",
+          "short_id": "c27a51d1052fedab"
+        }
+      },
+      "outbounds": []
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2",
+      "server": "cc.955667.xyz",
+      "server_port": 51843,
+      "password": "Rvp9jQAb1NVszLg3mfnXITWl",
+      "up_mbps": 50,
+      "down_mbps": 300,
+      "tls": {
+        "enabled": true,
+        "server_name": "cc.955667.xyz",
+        "insecure": false
+      },
+      "connect_timeout": "5s",
+      "outbounds": []
+    },
+    {
+      "type": "tuic",
+      "tag": "tuic5-cc",
+      "server": "cc.955667.xyz",
+      "server_port": 48960,
+      "uuid": "b651f061-55ed-4015-a008-037e0201f192",
+      "password": "3*#UWBl6fpF%$Q",
+      "congestion_control": "bbr",
+      "udp_relay_mode": "native",
+      "zero_rtt_handshake": true,
+      "heartbeat": "20s",
+      "tls": {
+        "enabled": true,
+        "server_name": "cc.955667.xyz",
+        "insecure": false,
+        "alpn": [
+          "h3"
+        ]
+      },
+      "outbounds": []
+    },
+    {
+      "tag": "香港节点",
+      "type": "urltest",
+      "tolerance": 300,
+      "outbounds": [
+        "香港-IPLC",
+        "香港-直连"
+      ]
+    },
+    {
+      "tag": "香港-IPLC",
+      "type": "urltest",
+      "providers": [
+        "🛫 机场订阅"
+      ],
+      "include": "(?i)(IPLC-香港)",
+      "exclude": "(?i)(家宽)",
+      "outbounds": []
+    },
+    {
+      "tag": "香港-直连",
+      "type": "urltest",
+      "providers": [
+        "🛫 机场订阅"
+      ],
+      "include": "(?i)(直连-香港)",
+      "outbounds": []
+    },
+    {
+      "tag": "台湾节点",
+      "type": "urltest",
+      "providers": [
+        "🛫 机场订阅"
+      ],
+      "include": "(?i)(🇹🇼|台|tw|taiwan|tai wan)",
+      "outbounds": []
+    },
+    {
+      "tag": "日本节点",
+      "type": "urltest",
+      "providers": [
+        "🛫 机场订阅"
+      ],
+      "include": "(?i)(🇯🇵|日|jp|japan)",
+      "outbounds": []
+    },
+    {
+      "tag": "新加坡节点",
+      "type": "urltest",
+      "providers": [
+        "🛫 机场订阅"
+      ],
+      "include": "(?i)(🇸🇬|新|sg|singapore)",
+      "outbounds": []
+    },
+    {
+      "tag": "美国节点",
+      "type": "urltest",
+      "tolerance": 100,
+      "providers": [
+        "🛫 机场订阅"
+      ],
+      "include": "(?i)(🇺🇸|美|us|unitedstates|united states)",
+      "outbounds": []
+    },
+    {
+      "tag": "免费节点",
+      "type": "urltest",
+      "tolerance": 100,
+      "providers": [
+        "🆓 免费订阅"
+      ],
+      "outbounds": []
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "dns_direct",
+    "rules": [
+      {
+        "rule_set": [
+          "telegramip"
+        ],
+        "domain": [
+          "Mijia Cloud"
+        ],
+        "invert": true,
+        "action": "sniff"
+      },
+      {
+        "ip_cidr": [
+          "10.0.0.0/24"
+        ],
+        "outbound": "回家组网"
+      },
+      {
+        "ip_cidr": [
+          "192.168.6.0/24"
+        ],
+        "outbound": "回家组网"
+      },
+      {
+        "type": "logical",
+        "mode": "or",
+        "rules": [
+          {
+            "protocol": [
+              "dns"
+            ]
+          },
+          {
+            "port": 53
+          }
+        ],
+        "action": "hijack-dns"
+      },
+      {
+        "clash_mode": [
+          "Direct"
+        ],
+        "outbound": "DIRECT"
+      },
+      {
+        "clash_mode": [
+          "Global"
+        ],
+        "outbound": "GLOBAL"
+      },
+      {
+        "rule_set": [
+          "private"
+        ],
+        "outbound": "私有网络"
+      },
+      {
+        "rule_set": [
+          "selfuse"
+        ],
+        "outbound": "国外域名"
+      },
+      {
+        "rule_set": [
+          "applications"
+        ],
+        "outbound": "直连软件"
+      },
+      {
+        "rule_set": [
+          "microsoft-cn"
+        ],
+        "outbound": "微软服务"
+      },
+      {
+        "rule_set": [
+          "apple-cn"
+        ],
+        "outbound": "苹果服务"
+      },
+      {
+        "rule_set": [
+          "google-cn"
+        ],
+        "outbound": "谷歌服务"
+      },
+      {
+        "rule_set": [
+          "games-cn"
+        ],
+        "outbound": "游戏服务"
+      },
+      {
+        "rule_set": [
+          "games"
+        ],
+        "outbound": "游戏平台"
+      },
+      {
+        "rule_set": [
+          "ai"
+        ],
+        "outbound": "AI 平台"
+      },
+      {
+        "rule_set": [
+          "networktest"
+        ],
+        "outbound": "网络测试"
+      },
+      {
+        "rule_set": [
+          "proxy"
+        ],
+        "outbound": "国外域名"
+      },
+      {
+        "rule_set": [
+          "cn"
+        ],
+        "outbound": "国内域名"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "私有网络"
+      },
+      {
+        "rule_set": [
+          "telegramip"
+        ],
+        "outbound": "电报消息"
+      },
+      {
+        "action": "resolve",
+        "match_only": true
+      },
+      {
+        "rule_set": [
+          "cnip"
+        ],
+        "outbound": "国内 IP"
+      }
+    ],
+    "rule_set": [
+      {
+        "tag": "trackerslist",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/trackerslist.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/trackerslist.srs"
+      },
+      {
+        "tag": "selfuse",
+        "type": "remote",
+        "format": "source",
+        "path": "./ruleset/selfuse.json",
+        "url": "https://gist.githubusercontent.com/AcccBa/a3c14ed0786eee1515f302a0c2ed97a2/raw/selfuse.json"
+      },
+      {
+        "tag": "ads",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/ads.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/ads.srs"
+      },
+      {
+        "tag": "private",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/private.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/private.srs"
+      },
+      {
+        "tag": "applications",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/applications.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/applications.srs"
+      },
+      {
+        "tag": "microsoft-cn",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/microsoft-cn.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/microsoft-cn.srs"
+      },
+      {
+        "tag": "apple-cn",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/apple-cn.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/apple-cn.srs"
+      },
+      {
+        "tag": "google-cn",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/google-cn.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/google-cn.srs"
+      },
+      {
+        "tag": "games-cn",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/games-cn.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/games-cn.srs"
+      },
+      {
+        "tag": "games",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/games.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/games.srs"
+      },
+      {
+        "tag": "ai",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/ai.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/ai.srs"
+      },
+      {
+        "tag": "networktest",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/networktest.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/networktest.srs"
+      },
+      {
+        "tag": "proxy",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/proxy.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/proxy.srs"
+      },
+      {
+        "tag": "cn",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/cn.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/cn.srs"
+      },
+      {
+        "tag": "telegramip",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/telegramip.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/telegramip.srs"
+      },
+      {
+        "tag": "cnip",
+        "type": "remote",
+        "format": "binary",
+        "path": "./ruleset/cnip.srs",
+        "url": "https://github.com/DustinWin/ruleset_geodata/releases/download/sing-box-ruleset/cnip.srs"
+      }
+    ],
+    "final": "漏网之鱼",
+    "auto_detect_interface": true,
+    "override_android_vpn": true
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "store_fakeip": true
+    },
+    "clash_api": {
+      "external_controller": "127.0.0.1:9999",
+      "external_ui": "ui",
+      "external_ui_download_url": "https://github.com/Zephyruso/zashboard/archive/gh-pages.zip",
+      "secret": ""
+    },
+    "urltest_unified_delay": true
+  },
+  "endpoints": []
+}

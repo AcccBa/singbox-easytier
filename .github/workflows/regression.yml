@@ -55,6 +55,17 @@ jobs:
           /tmp/sing-box-full version
           /tmp/sing-box-full version 2>&1 | grep -q easytier || { echo "FATAL: 构建里没有 easytier 出站"; exit 1; }
 
+      - name: 真机配置校验（防字段级漂移，这次 beta.6 同步就是靠它兑底）
+        run: |
+          set -euo pipefail
+          CFG=configs/phone_singbox.check.json
+          # 守泄漏：这份副本只允许放占位 secret，谁把真 network_secret 提上来直接红
+          if ! grep -q '"network_secret": "Ckacfe1ed17893a767ef14c2"' "$CFG"; then
+            echo "FATAL: $CFG 的 network_secret 不是约定占位值，禁止提交真凭据"; exit 1
+          fi
+          # 用真二进制整份 decode+build，字段名不认就会像 route.rules[22].match_only 那样当场报错
+          /tmp/sing-box-full check -c "$CFG"
+
       - name: go vet
         run: go vet -tags "with_easytier,with_quic,with_wireguard,with_utls,with_clash_api" ./protocol/easytier/... ./option/... ./include/...
 
